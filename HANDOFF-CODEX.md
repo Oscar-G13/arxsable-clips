@@ -6,7 +6,7 @@ Finish with the report in section 10.
 ## 0. What you are installing
 
 - App: Arx Clips Local 1.0.0, a local web app that turns long videos or links into scored 9:16 clips.
-- Source: `https://github.com/Oscar-G13/arxsable-clips`, branch **`arx-clips-local`** (public repo; branch `main` is a different app, never touch it).
+- Source: private repo `https://github.com/Oscar-G13/arx-clips-local`, branch `main`. Section 0b creates it from the old public branch first.
 - Target: **ArxSablePC**, Windows 11, RTX 3070 Ti 8 GB, 32 GB RAM, Windows user `oscar`.
 - Install folder on the PC: `C:\Users\oscar\arx-clips-local`
 - Data folder on the PC: `C:\Users\oscar\ArxClips` (library, clips, exports, logs)
@@ -19,6 +19,93 @@ Rules for this job:
 - Do not change firewall, driver, Windows Update or power settings.
 - Do not install anything on the PC beyond what `install.ps1` installs.
 - If a step fails twice the same way, stop, and report what failed with the log lines.
+- Never make `Oscar-G13/arx-clips-local` public, and never push this code to the public `Oscar-G13/arxsable-clips` fork. In that fork, touch nothing but the one branch section 0b removes; its `main` is a different app.
+
+## 0b. Make the code private (do this first)
+
+The code sits on a public branch, `arx-clips-local`, of Oscar's public fork `Oscar-G13/arxsable-clips`. Move it to a private repo under his account, check the copy is complete, and only then remove the public branch. Use `gh` on hermes, which is signed in as Oscar.
+
+```bash
+gh api user --jq .login
+```
+
+Pass: prints `Oscar-G13`. If it prints anything else or errors, stop here and report it; do not sign in to another account.
+
+Create the private repo (skipped if it already exists):
+
+```bash
+gh api repos/Oscar-G13/arx-clips-local --jq .private 2>/dev/null || gh repo create Oscar-G13/arx-clips-local --private --description "Arx Clips Local: 9:16 clip engine for ArxSablePC"
+```
+
+```bash
+gh api repos/Oscar-G13/arx-clips-local --jq .private
+```
+
+Pass: prints `true`. If it prints `false`, run this, then check again:
+
+```bash
+gh repo edit Oscar-G13/arx-clips-local --visibility private --accept-visibility-change-consequences
+```
+
+Note the fork's `main` so you can prove it was left alone:
+
+```bash
+export FORK_MAIN=$(gh api repos/Oscar-G13/arxsable-clips/git/ref/heads/main --jq .object.sha) && echo "$FORK_MAIN"
+```
+
+Check the public branch is still there:
+
+```bash
+gh api repos/Oscar-G13/arxsable-clips/git/ref/heads/arx-clips-local --jq .object.sha
+```
+
+If that prints `Not Found`, an earlier run already removed it. Then run only the `gh repo clone` command under "Verify the private copy" and `git -C /tmp/arx-priv log -1 --format="%s"`; pass if the message starts with `Hand-off: move the code to a private repo` (or a later commit), and go on to section 1.
+
+Copy the branch, with its full history, into the private repo as `main`:
+
+```bash
+rm -rf /tmp/arx-pub && git clone --single-branch -b arx-clips-local https://github.com/Oscar-G13/arxsable-clips.git /tmp/arx-pub
+```
+
+```bash
+git -C /tmp/arx-pub -c credential.helper= -c 'credential.helper=!gh auth git-credential' push https://github.com/Oscar-G13/arx-clips-local.git arx-clips-local:refs/heads/main
+```
+
+If the push is rejected because the private repo already has different commits, stop and report it. Do not force-push.
+
+### Verify the private copy
+
+```bash
+rm -rf /tmp/arx-priv && gh repo clone Oscar-G13/arx-clips-local /tmp/arx-priv
+```
+
+```bash
+echo "public  $(git -C /tmp/arx-pub rev-parse HEAD) $(git -C /tmp/arx-pub rev-list --count HEAD)"; echo "private $(git -C /tmp/arx-priv rev-parse HEAD) $(git -C /tmp/arx-priv rev-list --count HEAD)"; git -C /tmp/arx-priv log -1 --format="%s"
+```
+
+```bash
+diff -r -x .git /tmp/arx-pub /tmp/arx-priv && ls /tmp/arx-priv/scripts/windows/install.ps1 /tmp/arx-priv/HANDOFF-CODEX.md /tmp/arx-priv/uv.lock /tmp/arx-priv/samples/selftest.mp4 && echo TREES-MATCH
+```
+
+Pass, all three: the public and private lines show the same commit hash and the same count (4 or more), the last commit message starts with `Hand-off: move the code to a private repo`, and the last command ends with `TREES-MATCH`. If any of these fails, stop here, leave the public branch alone, and report it.
+
+### Remove the public branch
+
+Only after every check above passed:
+
+```bash
+gh api -X DELETE repos/Oscar-G13/arxsable-clips/git/refs/heads/arx-clips-local
+```
+
+```bash
+gh api repos/Oscar-G13/arxsable-clips/branches --jq '.[].name'; echo "main now $(gh api repos/Oscar-G13/arxsable-clips/git/ref/heads/main --jq .object.sha), was $FORK_MAIN"
+```
+
+Pass: `arx-clips-local` is not in the list, and the two `main` hashes are the same.
+
+```bash
+rm -rf /tmp/arx-pub
+```
 
 ## 1. SSH to ArxSablePC
 
@@ -54,22 +141,10 @@ Pass: prints `oscar`, a Windows 11 caption and `NVIDIA GeForce RTX 3070 Ti, <dri
 
 ## 2. Get the code onto the PC
 
-Check whether the PC has git:
+The repo is private, so clone it on hermes (where `gh` is signed in) and copy a zip to the PC. The PC needs no GitHub sign-in.
 
 ```bash
-winps 'Get-Command git -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source'
-```
-
-**If it printed a path**, clone (or update) on the PC:
-
-```bash
-winps 'if (Test-Path C:\Users\oscar\arx-clips-local\.git) { git -C C:\Users\oscar\arx-clips-local fetch origin arx-clips-local; git -C C:\Users\oscar\arx-clips-local checkout arx-clips-local; git -C C:\Users\oscar\arx-clips-local reset --hard origin/arx-clips-local } else { git clone -b arx-clips-local https://github.com/Oscar-G13/arxsable-clips.git C:\Users\oscar\arx-clips-local }; git -C C:\Users\oscar\arx-clips-local log -1 --format="%h %s"'
-```
-
-**If it printed nothing**, clone on hermes and copy a zip over:
-
-```bash
-rm -rf /tmp/arx-clips-local && git clone -b arx-clips-local https://github.com/Oscar-G13/arxsable-clips.git /tmp/arx-clips-local
+rm -rf /tmp/arx-clips-local && gh repo clone Oscar-G13/arx-clips-local /tmp/arx-clips-local
 ```
 
 ```bash
@@ -84,7 +159,11 @@ scp /tmp/arx-clips-local.zip $PC:arx-clips-local.zip
 winps '$d="C:\Users\oscar\arx-clips-local"; New-Item -ItemType Directory -Force $d | Out-Null; Expand-Archive -Force "$HOME\arx-clips-local.zip" $d; Remove-Item "$HOME\arx-clips-local.zip"; Get-ChildItem $d | Select-Object -ExpandProperty Name'
 ```
 
-Pass: the folder lists `arxclips`, `scripts`, `samples`, `pyproject.toml`, `uv.lock`, `HANDOFF-CODEX.md`.
+```bash
+rm -f /tmp/arx-clips-local.zip
+```
+
+Pass: the folder lists `arxclips`, `scripts`, `samples`, `pyproject.toml`, `uv.lock`, `HANDOFF-CODEX.md`. An existing `.env` and `.venv` in that folder are kept.
 Write down the commit hash; it goes in the report.
 
 ## 3. API keys
@@ -262,7 +341,8 @@ Reply with this, filled in, and nothing else:
 
 ```
 Arx Clips Local on ArxSablePC: PASS | FAIL
-Commit: <hash> (branch arx-clips-local)
+Private repo: Oscar-G13/arx-clips-local private <yes/no>; copy verified <yes/no>; public branch removed <yes/no>; fork main unchanged <yes/no>
+Commit: <hash> (private repo, main)
 GPU: <name>, driver <version>, CUDA devices <n>, encoder <h264_nvenc|libx264>
 Keys: anthropic <yes/no>, openai <yes/no>, model used <provider + model>
 Install: <PASS/FAIL>, <minutes>
@@ -278,4 +358,4 @@ Failures and what you tried: <none, or details with log lines>
 
 ## Updating later
 
-Rerun section 2 (git pull or a fresh zip), then section 4. Keys in `.env` are kept.
+Rerun section 2 (fresh clone of the private repo on hermes, zip to the PC), then section 4. Keys in `.env` are kept.

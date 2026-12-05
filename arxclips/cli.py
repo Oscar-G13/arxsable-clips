@@ -355,6 +355,7 @@ def cmd_doctor() -> int:
         "anthropic_model": s["anthropic_model"],
         "whisper_model": s["whisper_model"],
         "deno": shutil.which("deno"),
+        "ffmpeg_path": shutil.which(gpu.ffmpeg_bin()) or gpu.ffmpeg_bin(),
         **gpu.summary(),
     }
     try:

@@ -11,7 +11,7 @@ re-frame any of them, and export the ones you want.
 ## Install (Windows 11, NVIDIA GPU)
 
 ```powershell
-git clone https://github.com/Oscar-G13/arx-clips-local.git
+git clone -b arx-clips-local https://github.com/Oscar-G13/arxsable-clips.git arx-clips-local
 ```
 
 ```powershell

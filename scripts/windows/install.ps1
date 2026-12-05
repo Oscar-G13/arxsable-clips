@@ -74,17 +74,20 @@ function Write-Utf8NoBom([string]$path, [string]$text) {
 Say "Arx Clips Local install starting in $Repo"
 
 # 1. NVIDIA driver -------------------------------------------------------------
-$smi = Get-Command nvidia-smi -ErrorAction SilentlyContinue
-if (-not $smi) {
+$smi = $null
+$smiCmd = Get-Command nvidia-smi -ErrorAction SilentlyContinue
+if ($smiCmd) { $smi = $smiCmd.Source } else {
     $cand = Join-Path $env:SystemRoot "System32\nvidia-smi.exe"
-    if (Test-Path $cand) { $smi = Get-Item $cand }
+    if (Test-Path $cand) { $smi = $cand }
 }
 if ($smi) {
-    $gpuLine = (& $smi.Source --query-gpu=name,driver_version,memory.total --format=csv,noheader 2>$null | Select-Object -First 1)
+    $gpuLine = (& $smi --query-gpu=name,driver_version,memory.total --format=csv,noheader 2>$null | Select-Object -First 1)
     if ($gpuLine) {
         $driver = ($gpuLine -split ",")[1].Trim()
         $major = [int]($driver -split "\.")[0]
-        if ($major -ge 528) { Mark "gpu" "ok" $gpuLine } else { Mark "gpu" "warn" "$gpuLine (driver 528+ needed for CUDA 12; update the NVIDIA driver)" }
+        if ($major -ge 570) { Mark "gpu" "ok" $gpuLine }
+        elseif ($major -ge 528) { Mark "gpu" "warn" "$gpuLine (Whisper on GPU works; NVENC in current ffmpeg wants driver 570+, otherwise clips encode on the CPU)" }
+        else { Mark "gpu" "warn" "$gpuLine (driver 528+ needed for CUDA 12; update the NVIDIA driver)" }
     } else { Mark "gpu" "warn" "nvidia-smi found but returned nothing" }
 } else {
     Mark "gpu" "warn" "no NVIDIA driver found; the app will run on CPU"
@@ -133,18 +136,6 @@ if (-not (Test-Ffmpeg $FfExe)) {
         Remove-Item $zip -Force -ErrorAction SilentlyContinue
         $ok = Test-Ffmpeg $FfExe
     } catch { Say "ffmpeg download failed: $($_.Exception.Message)" }
-    if (-not $ok) {
-        $winget = Get-Command winget -ErrorAction SilentlyContinue
-        if ($winget) {
-            Say "Trying winget Gyan.FFmpeg"
-            $null = Run $winget.Source @("install", "--id", "Gyan.FFmpeg", "-e", "--accept-source-agreements", "--accept-package-agreements", "--silent")
-            $found = Get-ChildItem -Path (Join-Path $env:LOCALAPPDATA "Microsoft\WinGet\Packages") -Recurse -Filter ffmpeg.exe -ErrorAction SilentlyContinue | Select-Object -First 1
-            if ($found -and (Test-Ffmpeg $found.FullName)) {
-                New-Item -ItemType Directory -Force -Path (Join-Path $FfDir "bin") | Out-Null
-                Copy-Item (Join-Path $found.DirectoryName "*") (Join-Path $FfDir "bin") -Force
-            }
-        }
-    }
 }
 if (Test-Ffmpeg $FfExe) {
     $ffVer = ((& $FfExe -hide_banner -version) | Select-Object -First 1)

@@ -1,0 +1,10 @@
+.venv/
+.env
+__pycache__/
+*.pyc
+.pytest_cache/
+data/
+*.part
+*.part.mp4
+*.ytdl
+/ArxClips/

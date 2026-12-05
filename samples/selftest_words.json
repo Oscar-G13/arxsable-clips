@@ -1,0 +1,1547 @@
+{
+"language": "en",
+"words": [
+{
+"text": "Alright,",
+"start": 0.6,
+"end": 1.089,
+"prob": 0.99
+},
+{
+"text": "let's",
+"start": 1.109,
+"end": 1.722,
+"prob": 0.99
+},
+{
+"text": "talk",
+"start": 1.742,
+"end": 1.987,
+"prob": 0.99
+},
+{
+"text": "about",
+"start": 2.007,
+"end": 2.381,
+"prob": 0.99
+},
+{
+"text": "Trump",
+"start": 2.401,
+"end": 2.805,
+"prob": 0.99
+},
+{
+"text": "for",
+"start": 2.825,
+"end": 3.049,
+"prob": 0.99
+},
+{
+"text": "a",
+"start": 3.069,
+"end": 3.109,
+"prob": 0.99
+},
+{
+"text": "second.",
+"start": 3.129,
+"end": 3.503,
+"prob": 0.99
+},
+{
+"text": "Every",
+"start": 3.843,
+"end": 4.277,
+"prob": 0.99
+},
+{
+"text": "single",
+"start": 4.297,
+"end": 4.681,
+"prob": 0.99
+},
+{
+"text": "week",
+"start": 4.701,
+"end": 4.961,
+"prob": 0.99
+},
+{
+"text": "there's",
+"start": 4.981,
+"end": 5.385,
+"prob": 0.99
+},
+{
+"text": "a",
+"start": 5.405,
+"end": 5.45,
+"prob": 0.99
+},
+{
+"text": "new",
+"start": 5.47,
+"end": 5.52,
+"prob": 0.99
+},
+{
+"text": "promise,",
+"start": 5.54,
+"end": 5.884,
+"prob": 0.99
+},
+{
+"text": "and",
+"start": 5.904,
+"end": 6.413,
+"prob": 0.99
+},
+{
+"text": "every",
+"start": 6.433,
+"end": 6.672,
+"prob": 0.99
+},
+{
+"text": "single",
+"start": 6.692,
+"end": 7.086,
+"prob": 0.99
+},
+{
+"text": "week",
+"start": 7.106,
+"end": 7.365,
+"prob": 0.99
+},
+{
+"text": "it",
+"start": 7.385,
+"end": 7.515,
+"prob": 0.99
+},
+{
+"text": "just",
+"start": 7.535,
+"end": 7.844,
+"prob": 0.99
+},
+{
+"text": "disappears.",
+"start": 7.864,
+"end": 8.558,
+"prob": 0.99
+},
+{
+"text": "He",
+"start": 8.898,
+"end": 9.197,
+"prob": 0.99
+},
+{
+"text": "said",
+"start": 9.217,
+"end": 9.446,
+"prob": 0.99
+},
+{
+"text": "prices",
+"start": 9.466,
+"end": 9.945,
+"prob": 0.99
+},
+{
+"text": "would",
+"start": 9.965,
+"end": 10.19,
+"prob": 0.99
+},
+{
+"text": "drop",
+"start": 10.21,
+"end": 10.444,
+"prob": 0.99
+},
+{
+"text": "on",
+"start": 10.464,
+"end": 10.669,
+"prob": 0.99
+},
+{
+"text": "day",
+"start": 10.689,
+"end": 10.863,
+"prob": 0.99
+},
+{
+"text": "one.",
+"start": 10.883,
+"end": 11.048,
+"prob": 0.99
+},
+{
+"text": "Day",
+"start": 11.388,
+"end": 11.687,
+"prob": 0.99
+},
+{
+"text": "one",
+"start": 11.707,
+"end": 11.872,
+"prob": 0.99
+},
+{
+"text": "came",
+"start": 11.892,
+"end": 12.261,
+"prob": 0.99
+},
+{
+"text": "and",
+"start": 12.281,
+"end": 12.366,
+"prob": 0.99
+},
+{
+"text": "went,",
+"start": 12.386,
+"end": 12.954,
+"prob": 0.99
+},
+{
+"text": "and",
+"start": 12.974,
+"end": 13.498,
+"prob": 0.99
+},
+{
+"text": "groceries",
+"start": 13.518,
+"end": 14.007,
+"prob": 0.99
+},
+{
+"text": "still",
+"start": 14.027,
+"end": 14.321,
+"prob": 0.99
+},
+{
+"text": "cost",
+"start": 14.341,
+"end": 14.67,
+"prob": 0.99
+},
+{
+"text": "more",
+"start": 14.69,
+"end": 14.965,
+"prob": 0.99
+},
+{
+"text": "than",
+"start": 14.985,
+"end": 15.134,
+"prob": 0.99
+},
+{
+"text": "they",
+"start": 15.154,
+"end": 15.294,
+"prob": 0.99
+},
+{
+"text": "did",
+"start": 15.314,
+"end": 15.538,
+"prob": 0.99
+},
+{
+"text": "last",
+"start": 15.558,
+"end": 15.813,
+"prob": 0.99
+},
+{
+"text": "year.",
+"start": 15.833,
+"end": 16.102,
+"prob": 0.99
+},
+{
+"text": "That's",
+"start": 16.442,
+"end": 16.926,
+"prob": 0.99
+},
+{
+"text": "not",
+"start": 16.946,
+"end": 17.136,
+"prob": 0.99
+},
+{
+"text": "a",
+"start": 17.156,
+"end": 17.196,
+"prob": 0.99
+},
+{
+"text": "plan,",
+"start": 17.216,
+"end": 17.475,
+"prob": 0.99
+},
+{
+"text": "that's",
+"start": 17.495,
+"end": 18.153,
+"prob": 0.99
+},
+{
+"text": "a",
+"start": 18.173,
+"end": 18.268,
+"prob": 0.99
+},
+{
+"text": "slogan.",
+"start": 18.288,
+"end": 18.587,
+"prob": 0.99
+},
+{
+"text": "And",
+"start": 18.927,
+"end": 19.296,
+"prob": 0.99
+},
+{
+"text": "the",
+"start": 19.316,
+"end": 19.416,
+"prob": 0.99
+},
+{
+"text": "wild",
+"start": 19.436,
+"end": 19.775,
+"prob": 0.99
+},
+{
+"text": "part",
+"start": 19.795,
+"end": 20.085,
+"prob": 0.99
+},
+{
+"text": "is",
+"start": 20.105,
+"end": 20.244,
+"prob": 0.99
+},
+{
+"text": "his",
+"start": 20.264,
+"end": 20.554,
+"prob": 0.99
+},
+{
+"text": "supporters",
+"start": 20.574,
+"end": 21.097,
+"prob": 0.99
+},
+{
+"text": "keep",
+"start": 21.117,
+"end": 21.382,
+"prob": 0.99
+},
+{
+"text": "defending",
+"start": 21.402,
+"end": 22.0,
+"prob": 0.99
+},
+{
+"text": "it",
+"start": 22.02,
+"end": 22.11,
+"prob": 0.99
+},
+{
+"text": "like",
+"start": 22.13,
+"end": 22.409,
+"prob": 0.99
+},
+{
+"text": "the",
+"start": 22.429,
+"end": 22.549,
+"prob": 0.99
+},
+{
+"text": "receipts",
+"start": 22.569,
+"end": 23.008,
+"prob": 0.99
+},
+{
+"text": "don't",
+"start": 23.028,
+"end": 23.337,
+"prob": 0.99
+},
+{
+"text": "exist.",
+"start": 23.357,
+"end": 23.836,
+"prob": 0.99
+},
+{
+"text": "If",
+"start": 24.176,
+"end": 24.465,
+"prob": 0.99
+},
+{
+"text": "a",
+"start": 24.485,
+"end": 24.62,
+"prob": 0.99
+},
+{
+"text": "president",
+"start": 24.64,
+"end": 25.099,
+"prob": 0.99
+},
+{
+"text": "promises",
+"start": 25.119,
+"end": 25.733,
+"prob": 0.99
+},
+{
+"text": "something",
+"start": 25.753,
+"end": 26.246,
+"prob": 0.99
+},
+{
+"text": "on",
+"start": 26.266,
+"end": 26.506,
+"prob": 0.99
+},
+{
+"text": "camera,",
+"start": 26.526,
+"end": 26.785,
+"prob": 0.99
+},
+{
+"text": "we",
+"start": 26.805,
+"end": 27.274,
+"prob": 0.99
+},
+{
+"text": "should",
+"start": 27.294,
+"end": 27.469,
+"prob": 0.99
+},
+{
+"text": "be",
+"start": 27.489,
+"end": 27.708,
+"prob": 0.99
+},
+{
+"text": "allowed",
+"start": 27.728,
+"end": 27.962,
+"prob": 0.99
+},
+{
+"text": "to",
+"start": 27.982,
+"end": 28.122,
+"prob": 0.99
+},
+{
+"text": "check",
+"start": 28.142,
+"end": 28.381,
+"prob": 0.99
+},
+{
+"text": "it.",
+"start": 28.401,
+"end": 28.546,
+"prob": 0.99
+},
+{
+"text": "You",
+"start": 28.886,
+"end": 29.215,
+"prob": 0.99
+},
+{
+"text": "can't",
+"start": 29.235,
+"end": 29.47,
+"prob": 0.99
+},
+{
+"text": "run",
+"start": 29.49,
+"end": 29.739,
+"prob": 0.99
+},
+{
+"text": "a",
+"start": 29.759,
+"end": 29.894,
+"prob": 0.99
+},
+{
+"text": "country",
+"start": 29.914,
+"end": 30.178,
+"prob": 0.99
+},
+{
+"text": "on",
+"start": 30.198,
+"end": 30.453,
+"prob": 0.99
+},
+{
+"text": "vibes",
+"start": 30.473,
+"end": 30.837,
+"prob": 0.99
+},
+{
+"text": "and",
+"start": 30.857,
+"end": 31.011,
+"prob": 0.99
+},
+{
+"text": "a",
+"start": 31.031,
+"end": 31.385,
+"prob": 0.99
+},
+{
+"text": "hat.",
+"start": 31.405,
+"end": 31.52,
+"prob": 0.99
+},
+{
+"text": "Now",
+"start": 32.77,
+"end": 33.159,
+"prob": 0.99
+},
+{
+"text": "here's",
+"start": 33.179,
+"end": 33.469,
+"prob": 0.99
+},
+{
+"text": "the",
+"start": 33.489,
+"end": 33.583,
+"prob": 0.99
+},
+{
+"text": "part",
+"start": 33.603,
+"end": 33.873,
+"prob": 0.99
+},
+{
+"text": "that",
+"start": 33.893,
+"end": 34.207,
+"prob": 0.99
+},
+{
+"text": "really",
+"start": 34.227,
+"end": 34.436,
+"prob": 0.99
+},
+{
+"text": "gets",
+"start": 34.456,
+"end": 34.81,
+"prob": 0.99
+},
+{
+"text": "me.",
+"start": 34.83,
+"end": 34.96,
+"prob": 0.99
+},
+{
+"text": "The",
+"start": 35.3,
+"end": 35.565,
+"prob": 0.99
+},
+{
+"text": "news",
+"start": 35.585,
+"end": 35.849,
+"prob": 0.99
+},
+{
+"text": "networks.",
+"start": 35.869,
+"end": 36.348,
+"prob": 0.99
+},
+{
+"text": "CNN",
+"start": 36.688,
+"end": 37.331,
+"prob": 0.99
+},
+{
+"text": "runs",
+"start": 37.351,
+"end": 37.631,
+"prob": 0.99
+},
+{
+"text": "one",
+"start": 37.651,
+"end": 37.815,
+"prob": 0.99
+},
+{
+"text": "headline,",
+"start": 37.835,
+"end": 38.309,
+"prob": 0.99
+},
+{
+"text": "Fox",
+"start": 38.329,
+"end": 38.983,
+"prob": 0.99
+},
+{
+"text": "runs",
+"start": 39.003,
+"end": 39.332,
+"prob": 0.99
+},
+{
+"text": "the",
+"start": 39.352,
+"end": 39.442,
+"prob": 0.99
+},
+{
+"text": "exact",
+"start": 39.462,
+"end": 39.99,
+"prob": 0.99
+},
+{
+"text": "opposite",
+"start": 40.01,
+"end": 40.474,
+"prob": 0.99
+},
+{
+"text": "headline,",
+"start": 40.494,
+"end": 40.973,
+"prob": 0.99
+},
+{
+"text": "about",
+"start": 40.993,
+"end": 41.632,
+"prob": 0.99
+},
+{
+"text": "the",
+"start": 41.652,
+"end": 41.771,
+"prob": 0.99
+},
+{
+"text": "same",
+"start": 41.791,
+"end": 42.076,
+"prob": 0.99
+},
+{
+"text": "five",
+"start": 42.096,
+"end": 42.42,
+"prob": 0.99
+},
+{
+"text": "second",
+"start": 42.44,
+"end": 42.804,
+"prob": 0.99
+},
+{
+"text": "clip.",
+"start": 42.824,
+"end": 43.213,
+"prob": 0.99
+},
+{
+"text": "Neither",
+"start": 43.553,
+"end": 43.992,
+"prob": 0.99
+},
+{
+"text": "of",
+"start": 44.012,
+"end": 44.097,
+"prob": 0.99
+},
+{
+"text": "them",
+"start": 44.117,
+"end": 44.381,
+"prob": 0.99
+},
+{
+"text": "shows",
+"start": 44.401,
+"end": 44.795,
+"prob": 0.99
+},
+{
+"text": "you",
+"start": 44.815,
+"end": 44.88,
+"prob": 0.99
+},
+{
+"text": "the",
+"start": 44.9,
+"end": 45.0,
+"prob": 0.99
+},
+{
+"text": "full",
+"start": 45.02,
+"end": 45.209,
+"prob": 0.99
+},
+{
+"text": "video.",
+"start": 45.229,
+"end": 45.618,
+"prob": 0.99
+},
+{
+"text": "They",
+"start": 45.958,
+"end": 46.332,
+"prob": 0.99
+},
+{
+"text": "cut",
+"start": 46.352,
+"end": 46.477,
+"prob": 0.99
+},
+{
+"text": "it",
+"start": 46.497,
+"end": 46.622,
+"prob": 0.99
+},
+{
+"text": "right",
+"start": 46.642,
+"end": 46.936,
+"prob": 0.99
+},
+{
+"text": "before",
+"start": 46.956,
+"end": 47.365,
+"prob": 0.99
+},
+{
+"text": "the",
+"start": 47.385,
+"end": 47.49,
+"prob": 0.99
+},
+{
+"text": "context,",
+"start": 47.51,
+"end": 48.049,
+"prob": 0.99
+},
+{
+"text": "and",
+"start": 48.069,
+"end": 48.602,
+"prob": 0.99
+},
+{
+"text": "then",
+"start": 48.622,
+"end": 48.877,
+"prob": 0.99
+},
+{
+"text": "the",
+"start": 48.897,
+"end": 49.001,
+"prob": 0.99
+},
+{
+"text": "anchors",
+"start": 49.021,
+"end": 49.44,
+"prob": 0.99
+},
+{
+"text": "act",
+"start": 49.46,
+"end": 49.7,
+"prob": 0.99
+},
+{
+"text": "shocked",
+"start": 49.72,
+"end": 50.139,
+"prob": 0.99
+},
+{
+"text": "when",
+"start": 50.159,
+"end": 50.478,
+"prob": 0.99
+},
+{
+"text": "nobody",
+"start": 50.498,
+"end": 50.857,
+"prob": 0.99
+},
+{
+"text": "trusts",
+"start": 50.877,
+"end": 51.326,
+"prob": 0.99
+},
+{
+"text": "them.",
+"start": 51.346,
+"end": 51.556,
+"prob": 0.99
+},
+{
+"text": "These",
+"start": 51.896,
+"end": 52.33,
+"prob": 0.99
+},
+{
+"text": "networks",
+"start": 52.35,
+"end": 52.789,
+"prob": 0.99
+},
+{
+"text": "are",
+"start": 52.809,
+"end": 52.918,
+"prob": 0.99
+},
+{
+"text": "not",
+"start": 52.938,
+"end": 53.188,
+"prob": 0.99
+},
+{
+"text": "selling",
+"start": 53.208,
+"end": 53.547,
+"prob": 0.99
+},
+{
+"text": "information.",
+"start": 53.567,
+"end": 54.24,
+"prob": 0.99
+},
+{
+"text": "They",
+"start": 54.58,
+"end": 54.954,
+"prob": 0.99
+},
+{
+"text": "are",
+"start": 54.974,
+"end": 55.049,
+"prob": 0.99
+},
+{
+"text": "selling",
+"start": 55.069,
+"end": 55.309,
+"prob": 0.99
+},
+{
+"text": "outrage,",
+"start": 55.329,
+"end": 55.802,
+"prob": 0.99
+},
+{
+"text": "because",
+"start": 55.822,
+"end": 56.521,
+"prob": 0.99
+},
+{
+"text": "outrage",
+"start": 56.541,
+"end": 56.995,
+"prob": 0.99
+},
+{
+"text": "gets",
+"start": 57.015,
+"end": 57.339,
+"prob": 0.99
+},
+{
+"text": "clicks,",
+"start": 57.359,
+"end": 57.758,
+"prob": 0.99
+},
+{
+"text": "and",
+"start": 57.778,
+"end": 58.302,
+"prob": 0.99
+},
+{
+"text": "clicks",
+"start": 58.322,
+"end": 58.676,
+"prob": 0.99
+},
+{
+"text": "pay",
+"start": 58.696,
+"end": 58.905,
+"prob": 0.99
+},
+{
+"text": "the",
+"start": 58.925,
+"end": 59.01,
+"prob": 0.99
+},
+{
+"text": "bills.",
+"start": 59.03,
+"end": 59.394,
+"prob": 0.99
+},
+{
+"text": "If",
+"start": 59.734,
+"end": 60.024,
+"prob": 0.99
+},
+{
+"text": "you",
+"start": 60.044,
+"end": 60.183,
+"prob": 0.99
+},
+{
+"text": "only",
+"start": 60.203,
+"end": 60.423,
+"prob": 0.99
+},
+{
+"text": "watch",
+"start": 60.443,
+"end": 60.747,
+"prob": 0.99
+},
+{
+"text": "one",
+"start": 60.767,
+"end": 60.986,
+"prob": 0.99
+},
+{
+"text": "channel,",
+"start": 61.006,
+"end": 61.356,
+"prob": 0.99
+},
+{
+"text": "you",
+"start": 61.376,
+"end": 61.859,
+"prob": 0.99
+},
+{
+"text": "are",
+"start": 61.879,
+"end": 61.979,
+"prob": 0.99
+},
+{
+"text": "only",
+"start": 61.999,
+"end": 62.204,
+"prob": 0.99
+},
+{
+"text": "getting",
+"start": 62.224,
+"end": 62.568,
+"prob": 0.99
+},
+{
+"text": "half",
+"start": 62.588,
+"end": 62.847,
+"prob": 0.99
+},
+{
+"text": "the",
+"start": 62.867,
+"end": 62.967,
+"prob": 0.99
+},
+{
+"text": "story.",
+"start": 62.987,
+"end": 63.351,
+"prob": 0.99
+},
+{
+"text": "Okay,",
+"start": 64.601,
+"end": 65.065,
+"prob": 0.99
+},
+{
+"text": "switching",
+"start": 65.085,
+"end": 65.828,
+"prob": 0.99
+},
+{
+"text": "gears,",
+"start": 65.848,
+"end": 66.242,
+"prob": 0.99
+},
+{
+"text": "because",
+"start": 66.262,
+"end": 66.946,
+"prob": 0.99
+},
+{
+"text": "I",
+"start": 66.966,
+"end": 67.12,
+"prob": 0.99
+},
+{
+"text": "know",
+"start": 67.14,
+"end": 67.25,
+"prob": 0.99
+},
+{
+"text": "why",
+"start": 67.27,
+"end": 67.475,
+"prob": 0.99
+},
+{
+"text": "most",
+"start": 67.495,
+"end": 67.714,
+"prob": 0.99
+},
+{
+"text": "of",
+"start": 67.734,
+"end": 67.854,
+"prob": 0.99
+},
+{
+"text": "you",
+"start": 67.874,
+"end": 67.968,
+"prob": 0.99
+},
+{
+"text": "are",
+"start": 67.988,
+"end": 68.103,
+"prob": 0.99
+},
+{
+"text": "here.",
+"start": 68.123,
+"end": 68.367,
+"prob": 0.99
+},
+{
+"text": "GTA",
+"start": 68.707,
+"end": 69.276,
+"prob": 0.99
+},
+{
+"text": "six.",
+"start": 69.296,
+"end": 69.59,
+"prob": 0.99
+},
+{
+"text": "Rockstar",
+"start": 69.93,
+"end": 70.534,
+"prob": 0.99
+},
+{
+"text": "has",
+"start": 70.554,
+"end": 70.868,
+"prob": 0.99
+},
+{
+"text": "not",
+"start": 70.888,
+"end": 71.013,
+"prob": 0.99
+},
+{
+"text": "said",
+"start": 71.033,
+"end": 71.247,
+"prob": 0.99
+},
+{
+"text": "a",
+"start": 71.267,
+"end": 71.432,
+"prob": 0.99
+},
+{
+"text": "price",
+"start": 71.452,
+"end": 71.652,
+"prob": 0.99
+},
+{
+"text": "yet,",
+"start": 71.672,
+"end": 71.881,
+"prob": 0.99
+},
+{
+"text": "but",
+"start": 71.901,
+"end": 72.375,
+"prob": 0.99
+},
+{
+"text": "the",
+"start": 72.395,
+"end": 72.52,
+"prob": 0.99
+},
+{
+"text": "rumors",
+"start": 72.54,
+"end": 72.854,
+"prob": 0.99
+},
+{
+"text": "say",
+"start": 72.874,
+"end": 73.123,
+"prob": 0.99
+},
+{
+"text": "seventy",
+"start": 73.143,
+"end": 73.612,
+"prob": 0.99
+},
+{
+"text": "dollars",
+"start": 73.632,
+"end": 74.046,
+"prob": 0.99
+},
+{
+"text": "for",
+"start": 74.066,
+"end": 74.246,
+"prob": 0.99
+},
+{
+"text": "the",
+"start": 74.266,
+"end": 74.32,
+"prob": 0.99
+},
+{
+"text": "base",
+"start": 74.34,
+"end": 74.635,
+"prob": 0.99
+},
+{
+"text": "game.",
+"start": 74.655,
+"end": 74.919,
+"prob": 0.99
+},
+{
+"text": "Honestly,",
+"start": 75.259,
+"end": 75.813,
+"prob": 0.99
+},
+{
+"text": "seventy",
+"start": 75.833,
+"end": 76.601,
+"prob": 0.99
+},
+{
+"text": "is",
+"start": 76.621,
+"end": 76.751,
+"prob": 0.99
+},
+{
+"text": "fair",
+"start": 76.771,
+"end": 77.09,
+"prob": 0.99
+},
+{
+"text": "for",
+"start": 77.11,
+"end": 77.285,
+"prob": 0.99
+},
+{
+"text": "a",
+"start": 77.305,
+"end": 77.345,
+"prob": 0.99
+},
+{
+"text": "game",
+"start": 77.365,
+"end": 77.649,
+"prob": 0.99
+},
+{
+"text": "that",
+"start": 77.669,
+"end": 77.903,
+"prob": 0.99
+},
+{
+"text": "took",
+"start": 77.923,
+"end": 78.103,
+"prob": 0.99
+},
+{
+"text": "over",
+"start": 78.123,
+"end": 78.477,
+"prob": 0.99
+},
+{
+"text": "ten",
+"start": 78.497,
+"end": 78.711,
+"prob": 0.99
+},
+{
+"text": "years",
+"start": 78.731,
+"end": 79.07,
+"prob": 0.99
+},
+{
+"text": "to",
+"start": 79.09,
+"end": 79.21,
+"prob": 0.99
+},
+{
+"text": "make.",
+"start": 79.23,
+"end": 79.445,
+"prob": 0.99
+},
+{
+"text": "What",
+"start": 79.785,
+"end": 80.124,
+"prob": 0.99
+},
+{
+"text": "is",
+"start": 80.144,
+"end": 80.283,
+"prob": 0.99
+},
+{
+"text": "not",
+"start": 80.303,
+"end": 80.543,
+"prob": 0.99
+},
+{
+"text": "fair",
+"start": 80.563,
+"end": 80.847,
+"prob": 0.99
+},
+{
+"text": "is",
+"start": 80.867,
+"end": 81.002,
+"prob": 0.99
+},
+{
+"text": "locking",
+"start": 81.022,
+"end": 81.391,
+"prob": 0.99
+},
+{
+"text": "half",
+"start": 81.411,
+"end": 81.72,
+"prob": 0.99
+},
+{
+"text": "the",
+"start": 81.74,
+"end": 81.845,
+"prob": 0.99
+},
+{
+"text": "map",
+"start": 81.865,
+"end": 82.124,
+"prob": 0.99
+},
+{
+"text": "behind",
+"start": 82.144,
+"end": 82.623,
+"prob": 0.99
+},
+{
+"text": "online",
+"start": 82.643,
+"end": 82.972,
+"prob": 0.99
+},
+{
+"text": "microtransactions.",
+"start": 82.992,
+"end": 84.235,
+"prob": 0.99
+},
+{
+"text": "The",
+"start": 84.575,
+"end": 84.839,
+"prob": 0.99
+},
+{
+"text": "trailer",
+"start": 84.859,
+"end": 85.198,
+"prob": 0.99
+},
+{
+"text": "broke",
+"start": 85.218,
+"end": 85.487,
+"prob": 0.99
+},
+{
+"text": "every",
+"start": 85.507,
+"end": 85.832,
+"prob": 0.99
+},
+{
+"text": "record",
+"start": 85.852,
+"end": 86.221,
+"prob": 0.99
+},
+{
+"text": "on",
+"start": 86.241,
+"end": 86.5,
+"prob": 0.99
+},
+{
+"text": "YouTube",
+"start": 86.52,
+"end": 86.834,
+"prob": 0.99
+},
+{
+"text": "in",
+"start": 86.854,
+"end": 87.079,
+"prob": 0.99
+},
+{
+"text": "one",
+"start": 87.099,
+"end": 87.179,
+"prob": 0.99
+},
+{
+"text": "day.",
+"start": 87.199,
+"end": 87.473,
+"prob": 0.99
+},
+{
+"text": "Vice",
+"start": 87.813,
+"end": 88.247,
+"prob": 0.99
+},
+{
+"text": "City",
+"start": 88.267,
+"end": 88.516,
+"prob": 0.99
+},
+{
+"text": "looks",
+"start": 88.536,
+"end": 88.861,
+"prob": 0.99
+},
+{
+"text": "unbelievable.",
+"start": 88.881,
+"end": 89.534,
+"prob": 0.99
+},
+{
+"text": "But",
+"start": 89.874,
+"end": 90.188,
+"prob": 0.99
+},
+{
+"text": "if",
+"start": 90.208,
+"end": 90.348,
+"prob": 0.99
+},
+{
+"text": "Rockstar",
+"start": 90.368,
+"end": 90.812,
+"prob": 0.99
+},
+{
+"text": "gets",
+"start": 90.832,
+"end": 91.176,
+"prob": 0.99
+},
+{
+"text": "greedy,",
+"start": 91.196,
+"end": 91.485,
+"prob": 0.99
+},
+{
+"text": "this",
+"start": 91.505,
+"end": 92.044,
+"prob": 0.99
+},
+{
+"text": "community",
+"start": 92.064,
+"end": 92.523,
+"prob": 0.99
+},
+{
+"text": "will",
+"start": 92.543,
+"end": 92.827,
+"prob": 0.99
+},
+{
+"text": "let",
+"start": 92.847,
+"end": 92.997,
+"prob": 0.99
+},
+{
+"text": "them",
+"start": 93.017,
+"end": 93.261,
+"prob": 0.99
+},
+{
+"text": "know.",
+"start": 93.281,
+"end": 93.511,
+"prob": 0.99
+}
+]
+}

@@ -1,0 +1,42 @@
+[project]
+name = "arx-clips-local"
+version = "1.0.0"
+description = "Arx Clips Local: long video in, scored 9:16 clips with Comic Sticker captions out. Runs on your own GPU. Based on SupoClip."
+readme = "README.md"
+license = { text = "AGPL-3.0-or-later" }
+requires-python = ">=3.11,<3.13"
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn>=0.30",
+    "python-multipart>=0.0.18",
+    "pydantic>=2.8",
+    "httpx>=0.27",
+    "numpy>=1.26,<3",
+    "opencv-python-headless>=4.10,<5",
+    "pillow>=10.4",
+    "faster-whisper>=1.1.1",
+    "yt-dlp[default]>=2025.1.15",
+    "anthropic>=0.75",
+    "openai>=1.50",
+    "python-dotenv>=1.0",
+    # CUDA 12 libraries that faster-whisper (CTranslate2) loads on the GPU. cuBLAS 12.9.3 has no Windows wheel.
+    "nvidia-cublas-cu12>=12.4,<12.9.3; sys_platform == 'win32' or sys_platform == 'linux'",
+    # ctranslate2's Windows wheel bundles cudnn64_9.dll 9.10.2.21; cuDNN needs its sub-libraries at the same version.
+    "nvidia-cudnn-cu12==9.10.2.21; sys_platform == 'win32' or sys_platform == 'linux'",
+]
+
+[project.scripts]
+arxclips = "arxclips.cli:main"
+
+[dependency-groups]
+dev = ["pytest>=8.3"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["arxclips"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

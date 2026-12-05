@@ -1,0 +1,31 @@
+{
+  "min_words": 200,
+  "must_hear": [
+    "trump",
+    "cnn",
+    "rockstar",
+    "vice city"
+  ],
+  "subjects": {
+    "trump": [
+      "trump",
+      "president",
+      "slogan",
+      "groceries"
+    ],
+    "media": [
+      "cnn",
+      "fox",
+      "networks",
+      "anchors",
+      "headline"
+    ],
+    "gta": [
+      "rockstar",
+      "gta",
+      "vice city",
+      "microtransactions",
+      "trailer"
+    ]
+  }
+}

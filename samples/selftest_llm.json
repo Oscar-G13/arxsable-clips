@@ -1,0 +1,294 @@
+{
+ "clip_analysis": {
+  "summary": "A rant in three parts: Trump's day-one price promise, how CNN and Fox spin the same clip, and what GTA 6 should cost.",
+  "topics": [
+   {
+    "title": "Trump's broken promises",
+    "first_sentence": 0,
+    "last_sentence": 7,
+    "summary": "Trump promised prices would drop on day one and they did not."
+   },
+   {
+    "title": "News media spin",
+    "first_sentence": 8,
+    "last_sentence": 15,
+    "summary": "CNN and Fox cut the same clip in opposite directions and sell outrage."
+   },
+   {
+    "title": "GTA 6 price and hype",
+    "first_sentence": 16,
+    "last_sentence": 23,
+    "summary": "A $70 GTA 6 is fair; locking the map behind microtransactions is not."
+   }
+  ],
+  "clips": [
+   {
+    "topic": 0,
+    "first_sentence": 0,
+    "last_sentence": 7,
+    "hook_title": "Trump Said Prices Would Drop On Day One",
+    "reasoning": "Names Trump, gives a concrete broken promise and lands a one-line burn.",
+    "hook_score": 20,
+    "engagement_score": 19,
+    "value_score": 17,
+    "shareability_score": 19,
+    "total_score": 75,
+    "hook_type": "statement"
+   },
+   {
+    "topic": 1,
+    "first_sentence": 9,
+    "last_sentence": 15,
+    "hook_title": "CNN And Fox Cut The Same Clip",
+    "reasoning": "Names both networks, shows the trick, ends on a clear takeaway.",
+    "hook_score": 21,
+    "engagement_score": 20,
+    "value_score": 20,
+    "shareability_score": 20,
+    "total_score": 81,
+    "hook_type": "contrast"
+   },
+   {
+    "topic": 2,
+    "first_sentence": 17,
+    "last_sentence": 23,
+    "hook_title": "Is $70 Fair For GTA 6?",
+    "reasoning": "Price number, a strong opinion and a call out to Rockstar in under 30 seconds.",
+    "hook_score": 23,
+    "engagement_score": 22,
+    "value_score": 20,
+    "shareability_score": 22,
+    "total_score": 87,
+    "hook_type": "statistic"
+   }
+  ]
+ },
+ "clip_rerank": {
+  "ranking": [
+   {
+    "candidate_id": 0,
+    "score": 90,
+    "reason": "Biggest audience and a hard number in the first line."
+   },
+   {
+    "candidate_id": 1,
+    "score": 83,
+    "reason": "Clear contrast that works without the rest of the video."
+   },
+   {
+    "candidate_id": 2,
+    "score": 74,
+    "reason": "Strong burn, but the setup leans on context."
+   }
+  ]
+ },
+ "ping": {
+  "ok": true
+ },
+ "caption_plan": {
+  "clips": [
+   {
+    "clip_id": 0,
+    "keywords": [
+     {
+      "word": 13,
+      "color": "green"
+     },
+     {
+      "word": 22,
+      "color": "green"
+     },
+     {
+      "word": 44,
+      "color": "red"
+     },
+     {
+      "word": 49,
+      "color": "orange"
+     },
+     {
+      "word": 58,
+      "color": "orange"
+     }
+    ],
+    "chips": [
+     {
+      "start_word": 0,
+      "end_word": 1,
+      "color": "orange"
+     },
+     {
+      "start_word": 2,
+      "end_word": 2,
+      "color": "yellow"
+     },
+     {
+      "start_word": 51,
+      "end_word": 51,
+      "color": "red"
+     },
+     {
+      "start_word": 55,
+      "end_word": 56,
+      "color": "blue"
+     }
+    ],
+    "shock_words": [
+     63
+    ],
+    "punchline_word": 20,
+    "emojis": [
+     {
+      "word": 0,
+      "emoji": "🎮"
+     },
+     {
+      "word": 13,
+      "emoji": "💵"
+     },
+     {
+      "word": 44,
+      "emoji": "🤑"
+     },
+     {
+      "word": 46,
+      "emoji": "🔥"
+     },
+     {
+      "word": 63,
+      "emoji": "😤"
+     }
+    ]
+   },
+   {
+    "clip_id": 1,
+    "keywords": [
+     {
+      "word": 11,
+      "color": "yellow"
+     },
+     {
+      "word": 33,
+      "color": "yellow"
+     },
+     {
+      "word": 49,
+      "color": "yellow"
+     },
+     {
+      "word": 53,
+      "color": "red"
+     },
+     {
+      "word": 59,
+      "color": "green"
+     },
+     {
+      "word": 62,
+      "color": "green"
+     }
+    ],
+    "chips": [
+     {
+      "start_word": 3,
+      "end_word": 3,
+      "color": "red"
+     },
+     {
+      "start_word": 7,
+      "end_word": 7,
+      "color": "blue"
+     }
+    ],
+    "shock_words": [
+     39
+    ],
+    "punchline_word": 73,
+    "emojis": [
+     {
+      "word": 2,
+      "emoji": "📺"
+     },
+     {
+      "word": 26,
+      "emoji": "✂️"
+     },
+     {
+      "word": 39,
+      "emoji": "😱"
+     },
+     {
+      "word": 53,
+      "emoji": "😡"
+     },
+     {
+      "word": 62,
+      "emoji": "💰"
+     }
+    ]
+   },
+   {
+    "clip_id": 2,
+    "keywords": [
+     {
+      "word": 24,
+      "color": "green"
+     },
+     {
+      "word": 36,
+      "color": "red"
+     },
+     {
+      "word": 51,
+      "color": "red"
+     },
+     {
+      "word": 64,
+      "color": "yellow"
+     },
+     {
+      "word": 69,
+      "color": "orange"
+     },
+     {
+      "word": 79,
+      "color": "green"
+     }
+    ],
+    "chips": [
+     {
+      "start_word": 4,
+      "end_word": 4,
+      "color": "red"
+     }
+    ],
+    "shock_words": [
+     21
+    ],
+    "punchline_word": 90,
+    "emojis": [
+     {
+      "word": 24,
+      "emoji": "💸"
+     },
+     {
+      "word": 51,
+      "emoji": "🤡"
+     },
+     {
+      "word": 64,
+      "emoji": "🧾"
+     },
+     {
+      "word": 73,
+      "emoji": "🎥"
+     },
+     {
+      "word": 90,
+      "emoji": "🧢"
+     }
+    ]
+   }
+  ]
+ }
+}

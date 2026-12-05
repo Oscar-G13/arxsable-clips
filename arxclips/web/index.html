@@ -1,0 +1,208 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Arx Clips</title>
+  <link rel="stylesheet" href="/web/styles.css">
+</head>
+<body>
+  <header class="top">
+    <a class="brand" href="#/new"><span class="brand-mark">ARX</span><span class="brand-word">CLIPS</span></a>
+    <nav>
+      <a href="#/new" data-nav="new">New</a>
+      <a href="#/library" data-nav="library">Library</a>
+      <a href="#/settings" data-nav="settings">Settings</a>
+      <a href="#/about" data-nav="about">About</a>
+    </nav>
+    <div class="status" id="status-pill" title="">…</div>
+  </header>
+
+  <main id="view"></main>
+
+  <div class="toast" id="toast" hidden></div>
+
+  <template id="tpl-new">
+    <section class="panel new">
+      <h1>Drop a long video, get ranked shorts</h1>
+      <form id="new-form" autocomplete="off">
+        <div class="source">
+          <input id="src-input" name="url" type="text" placeholder="Paste a YouTube, Twitch or Kick link, or a file path like D:\Videos\stream.mp4">
+          <label class="file-btn">
+            <input id="file-input" type="file" accept="video/*,.mkv,.mov,.mp4,.webm">
+            <span>Choose file</span>
+          </label>
+        </div>
+        <div class="drop" id="drop">or drop a video file here</div>
+        <div class="file-picked" id="file-picked" hidden></div>
+
+        <div class="grid-opts">
+          <label>From <input name="start" placeholder="0:00" class="short"></label>
+          <label>To <input name="end" placeholder="end" class="short"></label>
+          <label>Length
+            <select name="clip_length">
+              <option value="auto">Auto (15-60s)</option>
+              <option value="short">Short (15-30s)</option>
+              <option value="medium">Medium (30-60s)</option>
+              <option value="long">Long (60-90s)</option>
+            </select>
+          </label>
+          <label>Clips <input name="max_clips" type="number" min="1" max="30" class="short"></label>
+          <label>Framing
+            <select name="framing">
+              <option value="auto">Auto</option>
+              <option value="face">Follow face</option>
+              <option value="action">Follow action</option>
+              <option value="split">Facecam + gameplay</option>
+              <option value="fit">Full frame</option>
+            </select>
+          </label>
+        </div>
+        <div class="toggles">
+          <label class="tog"><input type="checkbox" name="captions" checked><span>Captions</span></label>
+          <label class="tog"><input type="checkbox" name="emojis" checked><span>Emojis</span></label>
+          <label class="tog"><input type="checkbox" name="credit" checked><span>Credit creator</span></label>
+          <input name="creator" placeholder="@handle (only if the file isn't from a link)" class="creator">
+        </div>
+        <button class="go" type="submit">Make clips</button>
+      </form>
+      <p class="hint">Long VODs: set From and To to just the stretch you want. Only that part is downloaded.</p>
+    </section>
+    <section class="panel recent">
+      <h2>Recent</h2>
+      <div id="recent-list" class="job-list"></div>
+    </section>
+  </template>
+
+  <template id="tpl-library">
+    <section class="panel">
+      <h1>Library</h1>
+      <div id="job-list" class="job-list"></div>
+    </section>
+  </template>
+
+  <template id="tpl-job">
+    <section class="panel job-head">
+      <div class="job-title-row">
+        <div>
+          <h1 id="job-title">…</h1>
+          <div class="job-meta" id="job-meta"></div>
+        </div>
+        <div class="job-actions">
+          <button class="ghost" id="btn-retry" hidden>Try again</button>
+          <button class="ghost danger" id="btn-delete">Delete</button>
+        </div>
+      </div>
+      <div class="progress" id="job-progress"><div class="bar"></div><span class="label"></span></div>
+      <div class="error" id="job-error" hidden></div>
+      <p class="summary" id="job-summary"></p>
+      <div class="notes" id="job-notes"></div>
+      <div class="timeline" id="timeline"></div>
+    </section>
+    <section class="clips" id="clips"></section>
+    <footer class="exportbar" id="exportbar" hidden>
+      <span id="sel-count">0 selected</span>
+      <button class="ghost" id="btn-select-all">Select all</button>
+      <button class="go small" id="btn-export">Export selected</button>
+      <button class="ghost" id="btn-zip">Download ZIP</button>
+      <button class="ghost" id="btn-open">Open folder</button>
+    </footer>
+  </template>
+
+  <template id="tpl-settings">
+    <section class="panel settings">
+      <h1>Settings</h1>
+      <form id="settings-form">
+        <h3>Branding</h3>
+        <label>Brand text <input name="brand_text"></label>
+        <label>Brand position
+          <select name="brand_position">
+            <option value="top-right">Top right</option>
+            <option value="top-left">Top left</option>
+            <option value="bottom-left">Bottom left</option>
+            <option value="off">Off</option>
+          </select>
+        </label>
+        <div class="logo-row">
+          <span>Logo</span>
+          <span id="logo-path" class="muted">none</span>
+          <label class="file-btn small"><input type="file" id="logo-input" accept=".png,.webp,.jpg,.jpeg"><span>Upload PNG</span></label>
+          <button type="button" class="ghost small" id="logo-remove">Remove</button>
+        </div>
+        <label class="tog"><input type="checkbox" name="credit_default"><span>Credit other creators by default</span></label>
+
+        <h3>Captions</h3>
+        <label class="tog"><input type="checkbox" name="captions_enabled"><span>Captions on new clips</span></label>
+        <label class="tog"><input type="checkbox" name="emojis_enabled"><span>Emojis on new clips</span></label>
+        <label>Font
+          <select name="caption_font"><option>Anton</option><option>Archivo Black</option></select>
+        </label>
+        <label>Size <input name="caption_font_size" type="number" min="60" max="160"></label>
+        <label>Height on screen (0.5 middle, 0.8 low) <input name="caption_y" type="number" step="0.01" min="0.4" max="0.85"></label>
+        <label>Tilt (degrees) <input name="caption_tilt_deg" type="number" step="0.5" min="0" max="8"></label>
+
+        <h3>Clip finding</h3>
+        <label>Default length
+          <select name="clip_length">
+            <option value="auto">Auto (15-60s)</option><option value="short">Short</option>
+            <option value="medium">Medium</option><option value="long">Long</option>
+          </select>
+        </label>
+        <label>Clips per video <input name="max_clips" type="number" min="1" max="30"></label>
+        <label>Hide clips scoring under <input name="min_score" type="number" min="0" max="100"></label>
+        <label>Default framing
+          <select name="framing">
+            <option value="auto">Auto</option><option value="face">Follow face</option>
+            <option value="action">Follow action</option><option value="split">Facecam + gameplay</option>
+            <option value="fit">Full frame</option>
+          </select>
+        </label>
+
+        <h3>Models</h3>
+        <label>Language model
+          <select name="llm_provider">
+            <option value="auto">Auto (Claude if a key is set)</option>
+            <option value="anthropic">Claude</option>
+            <option value="openai">OpenAI</option>
+            <option value="ollama">Ollama (local)</option>
+            <option value="none">Rules only</option>
+          </select>
+        </label>
+        <label>Claude model <input name="anthropic_model"></label>
+        <label>Claude effort
+          <select name="anthropic_effort"><option>medium</option><option>high</option><option>xhigh</option><option>max</option></select>
+        </label>
+        <label>OpenAI model <input name="openai_model"></label>
+        <label>Ollama model <input name="ollama_model"></label>
+        <label>Ollama address <input name="ollama_url"></label>
+        <label>Whisper model
+          <select name="whisper_model">
+            <option>large-v3</option><option>large-v3-turbo</option><option>distil-large-v3</option><option>medium</option><option>small</option>
+          </select>
+        </label>
+        <label>Speech language (blank = detect) <input name="whisper_language" placeholder="en"></label>
+        <div class="keys" id="keys"></div>
+
+        <h3>Output</h3>
+        <label>Max frame rate <input name="output_fps_cap" type="number" min="24" max="60"></label>
+        <label>Video bitrate <input name="video_bitrate"></label>
+        <label>Loudness (LUFS) <input name="loudness_lufs" type="number" step="0.5"></label>
+        <label>Export folder (blank = ArxClips\exports) <input name="export_dir"></label>
+        <button class="go" type="submit">Save</button>
+      </form>
+    </section>
+  </template>
+
+  <template id="tpl-about">
+    <section class="panel about">
+      <h1>About</h1>
+      <p><b>Arx Clips Local</b> <span id="about-version"></span>, an Arx Sable tool.</p>
+      <p>Built on <a href="https://github.com/Oscar-G13/arxsable-clips" target="_blank" rel="noreferrer">Arx Clips</a>, Arx Sable's fork of <a href="https://github.com/FujiwaraChoki/supoclip" target="_blank" rel="noreferrer">SupoClip</a> by FujiwaraChoki, taken from its AGPL-3.0 release. The clip-finding prompts, virality scoring, rerank, emoji map, YuNet face detection and crop smoothing come from that code. This app is licensed AGPL-3.0 too; its source is in the repository it was installed from.</p>
+      <p>Speech to text: faster-whisper (MIT). Face model: YuNet (Apache-2.0). Fonts: Anton, Archivo Black and Noto Color Emoji (SIL Open Font License).</p>
+      <div id="about-health" class="health"></div>
+    </section>
+  </template>
+
+  <script src="/web/app.js"></script>
+</body>
+</html>

@@ -172,6 +172,7 @@
     const drop = $("#drop");
     const picked = $("#file-picked");
     let pickedFile = null;
+    let settingsCache = null;
 
     try {
       const s = await api("/api/settings");
@@ -181,14 +182,41 @@
       form.framing.value = s.framing || "auto";
       form.captions.checked = !!s.captions_enabled;
       form.emojis.checked = !!s.emojis_enabled;
-      form.credit.checked = !!s.credit_default;
+      settingsCache = s;
     } catch (_) { /* defaults stay */ }
+    updateOverlayHint();
+
+    function isLink() {
+      if (pickedFile) return false;
+      const v = srcInput.value.trim();
+      return /^https?:\/\//i.test(v) || (!v);
+    }
+    function updateOverlayHint() {
+      const brandText = form.brand_text, creator = form.creator;
+      brandText.hidden = form.brand.value !== "custom";
+      creator.hidden = !(form.credit.value === "custom" || (form.credit.value === "on" && !isLink()));
+      const s = settingsCache || {};
+      const link = isLink();
+      const parts = [];
+      if (form.brand.value === "auto") {
+        const on = link ? (s.brand_on_links ?? true) : (s.brand_on_files ?? false);
+        parts.push(`Brand tag: ${on ? (s.brand_text || "on") : "off"}`);
+      }
+      if (form.credit.value === "auto") {
+        parts.push(`Credit: ${link ? ((s.credit_default ?? true) ? "the video's creator" : "off") : "off"}`);
+      }
+      $("#overlay-hint").textContent = parts.length ? `Auto for ${link ? "a link" : "your own file"}: ${parts.join(", ")}` : "";
+    }
+    form.brand.addEventListener("change", updateOverlayHint);
+    form.credit.addEventListener("change", updateOverlayHint);
+    srcInput.addEventListener("input", updateOverlayHint);
 
     function setFile(f) {
       pickedFile = f || null;
       picked.hidden = !pickedFile;
       picked.textContent = pickedFile ? `${pickedFile.name} (${(pickedFile.size / 1e6).toFixed(0)} MB) will be uploaded` : "";
       if (pickedFile) srcInput.value = "";
+      updateOverlayHint();
     }
     fileInput.addEventListener("change", () => setFile(fileInput.files[0]));
     srcInput.addEventListener("input", () => { if (srcInput.value.trim()) { pickedFile = null; picked.hidden = true; fileInput.value = ""; } });
@@ -207,9 +235,13 @@
         max_clips: form.max_clips.value,
         captions: form.captions.checked,
         emojis: form.emojis.checked,
-        credit: form.credit.checked,
-        creator: form.creator.value.trim(),
+        brand: form.brand.value,
+        brand_text: form.brand.value === "custom" ? form.brand_text.value.trim() : "",
+        credit: form.credit.value,
+        creator: form.creator.hidden ? "" : form.creator.value.trim(),
       };
+      if (fields.brand === "custom" && !fields.brand_text) { toast("Type the brand tag text, or pick Off.", true); return; }
+      if (fields.credit === "custom" && !fields.creator) { toast("Type the credit text, or pick Off.", true); return; }
       btn.disabled = true;
       try {
         let res;
@@ -469,7 +501,8 @@
         framing,
         tog("captions", "Captions"),
         tog("emojis", "Emojis"),
-        tog("credit", "Credit"),
+        state.job && state.job.credit ? tog("credit", "Credit") : null,
+        tog("brand", "Brand tag"),
         el("button", {
           type: "button", class: "ghost small", disabled: busy,
           onclick: async () => {

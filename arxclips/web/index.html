@@ -61,8 +61,27 @@
         <div class="toggles">
           <label class="tog"><input type="checkbox" name="captions" checked><span>Captions</span></label>
           <label class="tog"><input type="checkbox" name="emojis" checked><span>Emojis</span></label>
-          <label class="tog"><input type="checkbox" name="credit" checked><span>Credit creator</span></label>
-          <input name="creator" placeholder="@handle (only if the file isn't from a link)" class="creator">
+        </div>
+        <div class="overlay-opts">
+          <label>Brand tag
+            <select name="brand">
+              <option value="auto">Auto</option>
+              <option value="on">On</option>
+              <option value="off">Off</option>
+              <option value="custom">My own text</option>
+            </select>
+          </label>
+          <input name="brand_text" placeholder="Tag text, e.g. OSCAR UNFILTERED" class="overlay-text" hidden maxlength="40">
+          <label>Credit
+            <select name="credit">
+              <option value="auto">Auto</option>
+              <option value="on">On</option>
+              <option value="off">Off</option>
+              <option value="custom">My own text</option>
+            </select>
+          </label>
+          <input name="creator" placeholder="@handle or your own credit text" class="overlay-text" hidden maxlength="60">
+          <span class="overlay-hint muted" id="overlay-hint"></span>
         </div>
         <button class="go" type="submit">Make clips</button>
       </form>
@@ -129,7 +148,10 @@
           <label class="file-btn small"><input type="file" id="logo-input" accept=".png,.webp,.jpg,.jpeg"><span>Upload PNG</span></label>
           <button type="button" class="ghost small" id="logo-remove">Remove</button>
         </div>
-        <label class="tog"><input type="checkbox" name="credit_default"><span>Credit other creators by default</span></label>
+        <p class="muted">Auto on a new job means:</p>
+        <label class="tog"><input type="checkbox" name="brand_on_links"><span>Brand tag on clips from links</span></label>
+        <label class="tog"><input type="checkbox" name="brand_on_files"><span>Brand tag on clips from my own files</span></label>
+        <label class="tog"><input type="checkbox" name="credit_default"><span>Credit the creator on clips from links</span></label>
 
         <h3>Captions</h3>
         <label class="tog"><input type="checkbox" name="captions_enabled"><span>Captions on new clips</span></label>

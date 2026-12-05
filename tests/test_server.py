@@ -62,10 +62,13 @@ def test_bad_inputs(env):
 def test_full_review_flow(env):
     client, app, data = env
     job_id = run_job(client, app, {
-        "path": str(SAMPLES / "selftest.mp4"), "max_clips": 3, "creator": "@tester", "clip_length": "auto",
+        "path": str(SAMPLES / "selftest.mp4"), "max_clips": 3, "credit": "custom", "creator": "@tester",
+        "brand": "on", "clip_length": "auto",
     })
     job = client.get(f"/api/jobs/{job_id}").json()
     assert job["status"] == "done", job.get("error")
+    assert job["credit"] == "clip: @tester"
+    assert all(c["brand"] and c["credit"] for c in job["clips"])
     assert len(job["topics"]) == 3
     clips = sorted(job["clips"], key=lambda c: -c["score"])
     assert len(clips) == 3 and all(c["has_file"] for c in clips)
@@ -150,3 +153,50 @@ def test_upload_creates_job(env):
     assert Path(job["source"]).exists() and "?" not in Path(job["source"]).name
     assert job["options"]["clip_length"] == "short" and job["options"]["framing"] == "action"
     client.delete(f"/api/jobs/{job['id']}")
+
+
+def capture_renders(monkeypatch):
+    from arxclips import pipeline
+
+    seen = []
+
+    def fake_render(job, progress=None):
+        seen.append({"brand": job.brand_text, "logo": job.brand_logo, "credit": job.credit_text, "captions": job.captions})
+        job.out.parent.mkdir(parents=True, exist_ok=True)
+        job.out.write_bytes(b"")
+        return {}
+
+    monkeypatch.setattr(pipeline, "render_clip", fake_render)
+    return seen
+
+
+def test_monologue_defaults_have_no_brand_or_credit(env, monkeypatch):
+    client, app, _ = env
+    seen = capture_renders(monkeypatch)
+    job_id = run_job(client, app, {"path": str(SAMPLES / "selftest.mp4"), "max_clips": 2})
+    job = client.get(f"/api/jobs/{job_id}").json()
+    assert job["status"] == "done", job.get("error")
+    assert job["credit"] == ""
+    assert job["options"]["brand_mode"] == "auto" and job["options"]["credit_mode"] == "auto"
+    assert all(not c["brand"] and not c["credit"] and c["captions"] for c in job["clips"])
+    assert seen and all(r["brand"] == "" and r["credit"] == "" and r["captions"] for r in seen)
+
+    # Turning the brand tag on for one clip afterwards uses the Settings brand.
+    c = job["clips"][0]
+    seen.clear()
+    client.patch(f"/api/clips/{c['id']}", json={"brand": True, "render": False})
+    app.state.worker.pipeline.render_clip_row(c["id"])
+    assert seen[-1]["brand"] == client.get("/api/settings").json()["brand_text"]
+    client.delete(f"/api/jobs/{job_id}")
+
+
+def test_monologue_with_own_tag_and_credit(env, monkeypatch):
+    client, app, _ = env
+    seen = capture_renders(monkeypatch)
+    job_id = run_job(client, app, {"path": str(SAMPLES / "selftest.mp4"), "max_clips": 1,
+                                   "brand": "custom", "brand_text": "OSCAR UNFILTERED",
+                                   "credit": "custom", "creator": "Filmed by Oscar"})
+    job = client.get(f"/api/jobs/{job_id}").json()
+    assert job["credit"] == "Filmed by Oscar"
+    assert seen[0]["brand"] == "OSCAR UNFILTERED" and seen[0]["logo"] == "" and seen[0]["credit"] == "Filmed by Oscar"
+    client.delete(f"/api/jobs/{job_id}")

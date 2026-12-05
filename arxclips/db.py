@@ -54,6 +54,7 @@ CREATE TABLE IF NOT EXISTS clips (
     captions INTEGER NOT NULL DEFAULT 1,
     emojis INTEGER NOT NULL DEFAULT 1,
     credit INTEGER NOT NULL DEFAULT 1,
+    brand INTEGER NOT NULL DEFAULT 1,
     caption_plan TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT 'pending',   -- pending | rendering | ready | failed
     file TEXT NOT NULL DEFAULT '',
@@ -68,7 +69,7 @@ CREATE INDEX IF NOT EXISTS clips_job ON clips(job_id, rank);
 
 JSON_FIELDS_JOB = {"options", "topics", "notes"}
 JSON_FIELDS_CLIP = {"virality"}
-BOOL_FIELDS_CLIP = {"captions", "emojis", "credit", "selected"}
+BOOL_FIELDS_CLIP = {"captions", "emojis", "credit", "brand", "selected"}
 
 
 class Database:
@@ -81,6 +82,9 @@ class Database:
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA foreign_keys=ON")
         self._conn.executescript(SCHEMA)
+        cols = {r[1] for r in self._conn.execute("PRAGMA table_info(clips)")}
+        if "brand" not in cols:  # libraries made before per-clip brand toggles
+            self._conn.execute("ALTER TABLE clips ADD COLUMN brand INTEGER NOT NULL DEFAULT 1")
         self._conn.commit()
 
     @contextmanager

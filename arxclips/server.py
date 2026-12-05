@@ -21,6 +21,7 @@ from fastapi.staticfiles import StaticFiles
 from . import __version__
 from .config import FONTS_DIR, WEB_DIR, get_settings, secret
 from .db import Database
+from .overlays import job_overlay_options
 from .ingest import is_url, parse_time
 from .pipeline import delete_job_files, job_dir
 from .worker import Worker
@@ -102,12 +103,10 @@ def create_app(data_dir: Optional[Path] = None, start_worker: bool = True) -> Fa
             opts["max_clips"] = max(1, min(30, int(payload.get("max_clips") or get_settings()["max_clips"])))
         except (TypeError, ValueError):
             opts["max_clips"] = get_settings()["max_clips"]
-        for key in ("captions", "emojis", "credit"):
+        for key in ("captions", "emojis"):
             if key in payload:
                 opts[key] = _truthy(payload[key])
-        creator = (payload.get("creator") or "").strip()
-        if creator:
-            opts["creator"] = creator[:60]
+        job_overlay_options(payload, opts)
         lang = (payload.get("language") or "").strip()
         if lang:
             opts["language"] = lang[:8]
@@ -134,7 +133,8 @@ def create_app(data_dir: Optional[Path] = None, start_worker: bool = True) -> Fa
         file: UploadFile = File(...),
         start: str = Form(""), end: str = Form(""), clip_length: str = Form("auto"),
         framing: str = Form("auto"), max_clips: str = Form(""), captions: str = Form("true"),
-        emojis: str = Form("true"), credit: str = Form("true"), creator: str = Form(""),
+        emojis: str = Form("true"), credit: str = Form("auto"), creator: str = Form(""),
+        brand: str = Form("auto"), brand_text: str = Form(""),
     ) -> Dict[str, Any]:
         uploads = get_settings().data_dir / "uploads"
         uploads.mkdir(parents=True, exist_ok=True)
@@ -149,6 +149,7 @@ def create_app(data_dir: Optional[Path] = None, start_worker: bool = True) -> Fa
         opts = _job_options({
             "start": start, "end": end, "clip_length": clip_length, "framing": framing,
             "max_clips": max_clips, "captions": captions, "emojis": emojis, "credit": credit, "creator": creator,
+            "brand": brand, "brand_text": brand_text,
         })
         job_id = db.create_job("file", str(dst), opts)
         worker.submit_job(job_id)
@@ -225,7 +226,7 @@ def create_app(data_dir: Optional[Path] = None, start_worker: bool = True) -> Fa
                 raise HTTPException(400, "Unknown framing")
             changes["framing"] = f
             needs_render = True
-        for key in ("captions", "emojis", "credit"):
+        for key in ("captions", "emojis", "credit", "brand"):
             if key in payload:
                 changes[key] = _truthy(payload[key])
                 needs_render = True

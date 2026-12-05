@@ -167,7 +167,7 @@ export TESTURL="<the URL it printed>"
 winps "C:\\Users\\oscar\\arx-clips-local\\.venv\\Scripts\\arxclips.exe selftest --keep --url '$TESTURL' --report C:\\Users\\oscar\\ArxClips\\logs\\selftest-full.json"
 ```
 
-Pass for both: the last line reads `SELFTEST PASS`. Every `[PASS]` line must be there for: Transcript, Topic split, Clips found, Clips stay on one topic, Separate clips per subject, each Clip render (1080x1920 with audio), Face tracking, Facecam split layout. In the full run also: CUDA for Whisper, NVENC encoder, Language model, Link download (with a non-empty credit). `WARN` lines are allowed; report them.
+Pass for both: the last line reads `SELFTEST PASS`. Every `[PASS]` line must be there for: Transcript, Topic split, Clips found, Clips stay on one topic, Separate clips per subject, each Clip render (1080x1920 with audio), Face tracking, Own files: no tag or credit by default, Facecam split layout. In the full run also: CUDA for Whisper, NVENC encoder, Language model, Link download (with a non-empty credit). `WARN` lines are allowed; report them.
 
 ## 7. Real run from a link
 
@@ -206,6 +206,35 @@ winps 'Set-Location C:\Users\oscar\arx-clips-local; powershell -NoProfile -Execu
 
 Pass: prints `Arx Clips is running at http://localhost:8765` and a JSON health line with `"busy"` and `"provider"`.
 
+### 7b. Monologue from a local file
+
+Oscar also drops in his own talking-head monologues. Run the repo's talking-head sample as a local file with default options:
+
+```bash
+winps "C:\\Users\\oscar\\arx-clips-local\\.venv\\Scripts\\arxclips.exe run 'C:\\Users\\oscar\\arx-clips-local\\samples\\selftest.mp4' --max-clips 2"
+```
+
+Pass: prints `2 clips in Xs` (or 3), each with layout `face`.
+Pull a frame from its top clip:
+
+```bash
+winps '$c = Get-ChildItem C:\Users\oscar\ArxClips\jobs -Recurse -Filter *-c01.mp4 | Sort-Object LastWriteTime -Descending | Select-Object -First 1; $ff = Join-Path $env:LOCALAPPDATA "ArxClips\tools\ffmpeg\bin\ffmpeg.exe"; & $ff -v error -y -ss 6 -i $c.FullName -frames:v 1 "$HOME\arx-mono.png"'
+```
+
+```bash
+scp $PC:arx-mono.png /tmp/
+```
+
+Pass: the face is centered and in frame, captions in the lower third, and nothing in the top corners: no `GTA 6 AUTOPSY`, no `clip:` credit.
+
+Then the same file with his own tag and credit text:
+
+```bash
+winps "C:\\Users\\oscar\\arx-clips-local\\.venv\\Scripts\\arxclips.exe run 'C:\\Users\\oscar\\arx-clips-local\\samples\\selftest.mp4' --max-clips 1 --brand 'OSCAR UNFILTERED' --credit 'Filmed by Oscar'"
+```
+
+Pull a frame the same way (rerun the frame command, then the scp). Pass: `Filmed by Oscar` top left, `OSCAR UNFILTERED` top right.
+
 ## 8. Fallback: run a check in Oscar's desktop session
 
 Only if section 5 showed no CUDA or no NVENC over SSH. This runs the command in his signed-in session (he must be signed in; it runs hidden, nothing to click):
@@ -242,6 +271,7 @@ Full self test: <PASS/FAIL>; warnings: <list or none>
 Real run: <N> clips from <URL> in <seconds>s; all 1080x1920 h264 15-60 s: <yes/no>
 Top clip: [score] <title> (<start>-<end>s, layout <layout>)
 Frames: captions <ok/issue>, credit <ok/issue>, brand <ok/issue>, framing <ok/issue>
+Monologue (local file): <N> clips, layout <face>, no tag or credit by default <yes/no>, own tag and credit shown <yes/no>
 Desktop shortcut: <path>
 Failures and what you tried: <none, or details with log lines>
 ```

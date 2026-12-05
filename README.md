@@ -2,10 +2,11 @@
 
 Long video in, scored 9:16 clips out, on your own NVIDIA GPU.
 
-Paste a YouTube, Twitch or Kick link (or pick a file). The app transcribes it with Whisper on CUDA,
-splits it by topic, finds and scores the strongest moments, frames each one for vertical
-(face, facecam-over-gameplay split, action, or fit), burns in Comic Sticker captions with emoji,
-credits the creator, adds your brand, and encodes with NVENC. You review the clips, trim or
+Paste a YouTube, Twitch or Kick link, or drop in your own video (a talking-head monologue works
+as well as gameplay). The app transcribes it with Whisper on CUDA, splits it by topic, finds and
+scores the strongest moments, frames each one for vertical (face, facecam-over-gameplay split,
+action, fit, or fill for footage that is already vertical), burns in Comic Sticker captions with
+emoji, adds a brand tag and a creator credit when you want them, and encodes with NVENC. You review the clips, trim or
 re-frame any of them, and export the ones you want.
 
 ## Install (Windows 11, NVIDIA GPU)
@@ -37,6 +38,21 @@ Command line, from the repo folder:
 .venv\Scripts\arxclips run "https://www.youtube.com/watch?v=..." --max-clips 8
 ```
 
+Your own monologue, with no brand tag or credit (the default for your own files):
+
+```powershell
+.venv\Scripts\arxclips run "D:\Videos\monologue.mp4" --max-clips 6
+```
+
+The same file with your own tag and credit text:
+
+```powershell
+.venv\Scripts\arxclips run "D:\Videos\monologue.mp4" --brand "OSCAR UNFILTERED" --credit "Filmed by Oscar"
+```
+
+`--brand` and `--credit` each take `auto`, `on`, `off`, or your own text. The new-job form in the app
+has the same two choices.
+
 ```powershell
 .venv\Scripts\arxclips selftest
 ```
@@ -51,8 +67,10 @@ Clips and the library live in `%USERPROFILE%\ArxClips`. Exports go to `%USERPROF
 
 | Setting | Where | Default |
 |---|---|---|
-| Brand text or logo | Settings screen | GTA 6 AUTOPSY, top right |
-| Credit tag | per job and per clip | on for links |
+| Brand tag | per job (auto, on, off, your text) and per clip | auto: on for links, off for your own files |
+| Brand text or logo used by "on" | Settings screen | GTA 6 AUTOPSY, top right |
+| Credit tag | per job (auto, on, off, your text) and per clip | auto: `clip: @creator` for links, none for your own files |
+| What auto means | Settings screen, "Auto on a new job means" | as above |
 | Clip length | per job | auto (15 to 60 s) |
 | Language model | `.env` `ARXCLIPS_LLM_PROVIDER` | auto: Anthropic, OpenAI, Ollama, rules |
 | Whisper model | `.env` `ARXCLIPS_WHISPER_MODEL` | large-v3 |

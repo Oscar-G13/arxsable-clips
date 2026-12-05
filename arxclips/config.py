@@ -55,7 +55,9 @@ DEFAULTS: Dict[str, Any] = {
     "brand_text": "GTA 6 AUTOPSY",
     "brand_logo_path": "",
     "brand_position": "top-right",  # top-right | top-left | bottom-left | off
-    "credit_default": True,  # show "clip: @creator" on clips made from links
+    "credit_default": True,  # Auto credit: show "clip: @creator" on clips made from links
+    "brand_on_links": True,  # Auto brand tag on clips made from links
+    "brand_on_files": False,  # Auto brand tag on your own files (monologues): off
     # Captions (Comic Sticker)
     "captions_enabled": True,
     "emojis_enabled": True,
@@ -122,8 +124,10 @@ class Settings:
             except (OSError, ValueError):
                 pass
 
-    def get(self, key: str) -> Any:
-        return self._values.get(key, DEFAULTS.get(key))
+    def get(self, key: str, default: Any = None) -> Any:
+        if key in self._values:
+            return self._values[key]
+        return DEFAULTS.get(key, default)
 
     def __getitem__(self, key: str) -> Any:
         return self.get(key)

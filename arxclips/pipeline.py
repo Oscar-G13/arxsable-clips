@@ -18,6 +18,7 @@ from .framing import plan_framing
 from .ingest import Source, from_file, from_url, is_url, parse_time, trim_local
 from .llm import get_provider
 from .media import extract_audio, load_wav, probe
+from .overlays import clip_brand, resolve_brand, resolve_credit
 from .models import Analysis, CaptionPlan, ChipMark, EmojiMark, KeywordMark, Transcript
 from .render import RenderJob, render_clip
 from .signals import length_rule
@@ -77,13 +78,8 @@ class Pipeline:
                 src = from_file(Path(job["source"]), folder)
                 src = trim_local(src, start, end, folder)
             info = probe(src.path)
-            credit = ""
-            if opts.get("credit", settings["credit_default"]):
-                override = (opts.get("creator") or "").strip()
-                if override:
-                    credit = Source(path=src.path, handle=override).credit
-                elif job["source_kind"] == "url":
-                    credit = src.credit
+            credit = resolve_credit(opts, job["source_kind"], src.credit if job["source_kind"] == "url" else "", settings)
+            has_brand = bool(any(resolve_brand(opts, job["source_kind"], settings).values()))
             self.db.update_job(
                 job_id, title=src.title or Path(job["source"]).stem, creator=src.creator or src.handle,
                 credit=credit, duration=info.duration, stage="Reading the audio", progress=0.15,
@@ -159,6 +155,7 @@ class Pipeline:
                     "captions": bool(opts.get("captions", settings["captions_enabled"])),
                     "emojis": bool(opts.get("emojis", settings["emojis_enabled"])),
                     "credit": bool(credit),
+                    "brand": has_brand,
                     "caption_plan": json.dumps(plan_to_absolute(plan, first_word)),
                     "status": "pending",
                 })
@@ -211,6 +208,7 @@ class Pipeline:
                 font=settings["caption_font"], size=int(settings["caption_font_size"]),
                 y_center=float(settings["caption_y"]), tilt_deg=float(settings["caption_tilt_deg"]),
             )
+            brand = clip_brand(job["options"], job["source_kind"], settings, bool(clip.get("brand", 1)))
             out = folder / "clips" / f"{clip_id}.mp4"
             thumb = folder / "thumbs" / f"{clip_id}.jpg"
             stats = render_clip(
@@ -218,7 +216,7 @@ class Pipeline:
                     src=src, start=start, end=end, plan=framing, out=out, words=words,
                     caption_plan=plan, captions=bool(clip["captions"]), emojis=bool(clip["emojis"]),
                     credit_text=job["credit"] if clip["credit"] else "",
-                    brand_text=settings["brand_text"], brand_logo=settings["brand_logo_path"],
+                    brand_text=brand["text"], brand_logo=brand["logo"],
                     brand_position=settings["brand_position"], style=style,
                     fps_cap=float(settings["output_fps_cap"]), bitrate=str(settings["video_bitrate"]),
                     loudness=float(settings["loudness_lufs"]), thumb=thumb,

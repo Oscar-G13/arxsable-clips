@@ -45,7 +45,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_run.add_argument("--max-clips", type=int)
     p_run.add_argument("--length", default="auto", choices=["auto", "short", "medium", "long"])
     p_run.add_argument("--framing", default="auto", choices=["auto", "face", "action", "split", "fit"])
-    p_run.add_argument("--creator", help="credit handle for a local file, e.g. @someone")
+    p_run.add_argument("--creator", help="credit handle or text, e.g. @someone")
+    p_run.add_argument("--credit", default="auto", help="auto (links only), on, off, or your own text")
+    p_run.add_argument("--brand", default="auto", help="auto (links only), on (Settings brand), off, or your own text")
     p_run.add_argument("--no-captions", action="store_true")
     p_run.add_argument("--no-emojis", action="store_true")
     p_run.add_argument("--no-render", action="store_true")
@@ -145,9 +147,12 @@ def cmd_run(args) -> int:
         "clip_length": args.length, "framing": args.framing,
         "captions": not args.no_captions, "emojis": not args.no_emojis, "render": not args.no_render,
     }
-    for key in ("start", "end", "creator"):
+    for key in ("start", "end"):
         if getattr(args, key):
             options[key] = getattr(args, key)
+    from .overlays import job_overlay_options
+
+    job_overlay_options({"brand": args.brand, "credit": args.credit, "creator": args.creator or ""}, options)
     if args.max_clips:
         options["max_clips"] = args.max_clips
     if args.transcript_fixture:
@@ -242,7 +247,7 @@ def cmd_selftest(args) -> int:
                 report.add("Language model", False, f"{prov.name} {prov.model}: {type(exc).__name__}: {str(exc)[:300]}")
 
     # 3. Full pipeline on the sample ------------------------------------------------
-    options: Dict[str, Any] = {"clip_length": "auto", "max_clips": 4, "credit": True, "creator": "@selftest"}
+    options: Dict[str, Any] = {"clip_length": "auto", "max_clips": 4, "credit_mode": "custom", "creator": "@selftest", "brand_mode": "on"}
     if args.quick:
         options["transcript_fixture"] = str(words_fixture)
     t0 = time.time()
@@ -287,6 +292,18 @@ def cmd_selftest(args) -> int:
         report.add(name, ok, f"{info.width}x{info.height} {info.duration:.1f}s audio={info.has_audio} layout={c['layout_used']} score={c['score']}")
     face_clips = [c for c in clips if c["layout_used"] == "face"]
     report.add("Face tracking", bool(face_clips), f"{len(face_clips)} of {len(clips)} clips framed on the face")
+
+    # Your own files (monologues) get no brand tag or credit unless asked for.
+    from .overlays import job_overlay_options, resolve_brand, resolve_credit
+
+    own = job_overlay_options({})
+    own_brand = resolve_brand(own, "file", s)
+    own_credit = resolve_credit(own, "file", "", s)
+    report.add(
+        "Own files: no tag or credit by default",
+        not any(own_brand.values()) and not own_credit,
+        f"brand={own_brand['text'] or 'none'} credit={own_credit or 'none'} (links: brand={resolve_brand(own, 'url', s)['text'] or 'none'})",
+    )
 
     # 4. Split layout on the gameplay sample ------------------------------------------
     gp = SAMPLES / "selftest_gameplay.mp4"

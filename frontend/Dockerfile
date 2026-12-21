@@ -132,6 +132,7 @@ RUN useradd --system --uid 1001 --gid nodejs nextjs
 
 # Copy the built application
 COPY --from=builder /app/public ./public
+RUN find /app/public -type d -exec chmod 755 {} + && find /app/public -type f -exec chmod 644 {} +
 COPY --from=builder --chown=nextjs:nodejs /app/.next/standalone ./
 COPY --from=builder --chown=nextjs:nodejs /app/.next/static ./.next/static
 COPY --from=builder --chown=nextjs:nodejs /app/CHANGELOG.md ./CHANGELOG.md

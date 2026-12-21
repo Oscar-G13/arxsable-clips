@@ -32,7 +32,12 @@
     "canvasUnavailable": "Canvas is unavailable. Use background export.",
     "cannotDecode": "This browser cannot decode the source. Use background export.",
     "audioEncodeUnavailable": "Audio encoding is unavailable. Use background export.",
-    "noVideo": "Export produced no video."
+    "noVideo": "Export produced no video.",
+    "sourceIncomplete": "We couldn't fetch the whole source video for this clip, so we didn't open it with footage missing. Retry in a minute.",
+    "uploadShorter": "The original upload is shorter than this clip, so it can't be opened for editing.",
+    "rebuildBusy": "Wait for the current preparation or export to finish, then rebuild.",
+    "rebuildConflict": "This draft changed in another tab. Reload it before rebuilding.",
+    "noBackup": "No earlier draft is kept for this clip."
   },
   "keys": {
     "space": "Space",
@@ -42,6 +47,7 @@
   "tabs": {
     "captions": "Captions",
     "framing": "Framing",
+    "broll": "B-roll",
     "audio": "Audio",
     "effects": "Effects"
   },
@@ -80,7 +86,7 @@
     "applying": "Applying…",
     "applyAll": "Apply to all clips",
     "hookTitle": "Hook title",
-    "hookDescription": "Shown at the top for the first few seconds. Leave empty to remove it.",
+    "hookDescription": "Drag the title’s timeline edges to set when it appears. Leave empty to remove it.",
     "hookPlaceholder": "No hook title",
     "transcript": "Transcript",
     "wordCount": "{count} words",
@@ -117,7 +123,10 @@
     "zoom": "Zoom",
     "horizontal": "Horizontal position",
     "vertical": "Vertical position",
-    "center": "Center subject"
+    "center": "Center subject",
+    "landscapeHint": "This clip contains wide detail. A landscape version keeps it readable without cropping content.",
+    "useLandscape": "Use landscape version",
+    "autoLayout": "Generated layout"
   },
   "audioPanel": {
     "title": "Audio",
@@ -140,7 +149,7 @@
   "preview": {
     "fontError": "Caption font could not load. Check your connection before exporting.",
     "framingHint": "Drag the video to reframe · captions stay in place",
-    "captionHint": "Drag vertically to position captions",
+    "captionHint": "Drag text to move · drag a corner to resize · click to edit",
     "region": "Video preview",
     "title": "Preview",
     "size": "{width} × {height} · {fps} fps",
@@ -157,7 +166,14 @@
     "nextFrame": "Next frame",
     "pause": "Pause",
     "play": "Play",
-    "muted": "Muted"
+    "muted": "Muted",
+    "resizeText": "Resize {layer}, {corner}",
+    "corners": {
+      "nw": "top left",
+      "ne": "top right",
+      "sw": "bottom left",
+      "se": "bottom right"
+    }
   },
   "timeline": {
     "region": "Clip timeline",
@@ -180,7 +196,21 @@
     "moveEarlier": "Move segment earlier",
     "moveLater": "Move segment later",
     "duplicate": "Duplicate selected segment",
-    "remove": "Remove selected segment"
+    "remove": "Remove selected segment",
+    "zoomIn": "Zoom in",
+    "zoomOut": "Zoom out",
+    "tracks": {
+      "video": "Video",
+      "broll": "B-roll",
+      "captions": "Captions",
+      "audio": "Audio",
+      "hideCaptions": "Hide captions",
+      "showCaptions": "Show captions",
+      "mute": "Mute",
+      "unmute": "Unmute"
+    },
+    "hookStart": "Title start, seconds",
+    "hookEnd": "Title end, seconds"
   },
   "export": {
     "exported": "Video exported",
@@ -242,7 +272,7 @@
     "backup": "Back up draft",
     "reloadSaved": "Reload saved version",
     "retryPreparation": "Retry preparation",
-    "storageFull": "Local draft storage is full or unavailable. Keep this tab open until the server confirms your changes are saved.",
+    "storageFull": "This browser's storage for Arx Clips is full, so it can't keep a backup copy of your latest changes. Your edits still save to your account: wait for “All changes saved” before you close this tab.",
     "yourClips": "Your clips",
     "clips": "Clips",
     "editClip": "Edit clip {order}",
@@ -269,7 +299,10 @@
     "reloadTitle": "Load the saved version?",
     "reloadDescription": "This replaces local changes and undo history with the server draft. Back up your draft first if you want to keep your local changes.",
     "keepLocalDraft": "Keep local draft",
-    "loadSaved": "Load saved version"
+    "loadSaved": "Load saved version",
+    "switchClip": "Switch clip",
+    "clipOf": "of {count}",
+    "more": "More"
   },
   "shortcuts": {
     "playPause": "Play / pause",
@@ -278,8 +311,96 @@
     "setIn": "Set in point",
     "setOut": "Set out point",
     "split": "Split at playhead",
+    "removeBroll": "Remove selected B-roll",
     "undo": "Undo",
     "redo": "Redo",
-    "save": "Save draft"
+    "save": "Save draft",
+    "aiPrompt": "Ask AI to edit"
+  },
+  "broll": {
+    "lane": "B-roll",
+    "laneLabel": "B-roll track",
+    "clipLabel": "B-roll {query}, {start} to {end}",
+    "untitled": "Stock footage",
+    "laneEmpty": "Click to add B-roll here",
+    "title": "B-roll",
+    "description": "Stock footage shown over the clip while the speaker keeps talking. Captions stay on top.",
+    "suggest": "Auto-fill",
+    "listLabel": "B-roll in this clip",
+    "empty": "No B-roll yet. Auto-fill picks moments from what's said, or search below.",
+    "selectedTitle": "Selected B-roll",
+    "remove": "Remove",
+    "credit": "Video by {name} on <link>Pexels</link>",
+    "creditUnknown": "a Pexels creator",
+    "footageLength": "Footage length {duration}",
+    "start": "Start",
+    "end": "End",
+    "startSeconds": "B-roll start, seconds",
+    "endSeconds": "B-roll end, seconds",
+    "footageStart": "Footage starts at",
+    "jump": "Jump to",
+    "replace": "Replace footage",
+    "replaceTitle": "Replace footage",
+    "replaceDescription": "Pick footage to use instead. The timing stays the same.",
+    "searchTitle": "Add footage",
+    "searchDescription": "Search stock videos and pick one to add at the playhead ({time}).",
+    "searchPlaceholder": "e.g. city at night, coffee pour",
+    "searchLabel": "Search stock footage",
+    "searchButton": "Search",
+    "resultsLabel": "Stock footage results",
+    "useResult": "Use footage by {credit}",
+    "addResult": "Add footage by {credit} at the playhead",
+    "more": "Show more",
+    "noResults": "Nothing found for “{query}”. Try a simpler, more visual search.",
+    "attribution": "Stock footage from <link>Pexels</link>.",
+    "searchFailed": "Couldn't search stock footage.",
+    "noRoom": "There's B-roll at the playhead already. Move the playhead to a free spot.",
+    "suggested": "Added {count, plural, one {# B-roll clip} other {# B-roll clips}}.",
+    "nothingSuggested": "Nothing new to add: no other moment names something filmable.",
+    "suggestFailed": "Couldn't suggest B-roll.",
+    "unavailable": "Stock footage isn't set up on this server, so B-roll can't be added."
+  },
+  "ai": {
+    "label": "Ask AI to edit this clip",
+    "placeholder": "Edit with AI, e.g. remove the filler words",
+    "working": "Editing your clip…",
+    "send": "Run",
+    "dismiss": "Dismiss",
+    "undo": "Undo",
+    "apply": "Apply",
+    "editedMeanwhile": "You edited the clip while the AI worked, so its change wasn't applied yet.",
+    "length": "Now {duration} (was {was})",
+    "timeout": "The AI took too long. Try again.",
+    "failed": "Couldn't reach the AI. Try again.",
+    "title": "AI edit",
+    "remaining": "{remaining} of {limit} AI edits left this month.",
+    "resets": "Resets {date}.",
+    "subscriptionRequired": "AI editing requires Pro or Creator.",
+    "upgradeCreator": "Upgrade to Creator",
+    "viewPlans": "View plans"
+  },
+  "partLabel": "Part {n}",
+  "partClipLabel": "Part {n} · {title}",
+  "recovery": {
+    "sourceIncomplete": "The editing copy of this clip is only {duration} long instead of {expected}, so part of the clip is missing here. Your generated clip isn't affected. Rebuild the editing copy to fix it.",
+    "rebuild": "Rebuild editing copy",
+    "rebuildTitle": "Rebuild the editing copy?",
+    "rebuildDescription": "Arx Clips prepares this clip again from the original video, at its full length and with the framing it was generated with.",
+    "rebuildWarning": "Studio edits you made to this clip don't carry over to the new copy. Your current draft is kept on our servers: download it any time with “Download previous draft” in the ⋯ menu.",
+    "rebuildConfirm": "Rebuild",
+    "rebuildStarted": "Rebuilding the editing copy…",
+    "downloadPrevious": "Download previous draft",
+    "browserBackups": "Browser backups",
+    "manageBackups": "See what's stored",
+    "backupsTitle": "Browser backups of your drafts",
+    "backupsDescription": "Your drafts save to your Arx Clips account. This browser also keeps a small copy of changes that haven't reached the server yet, in case the tab closes or you go offline, plus a short undo history for your last few clips. Deleting projects doesn't change this storage.",
+    "backupsSummary": "{entries, plural, =0 {No clips have a browser backup} one {# clip has a browser backup} other {# clips have a browser backup}} ({size})",
+    "backupsUnsaved": "{count, plural, =0 {All of them are already saved to your account.} one {# has changes that aren't in your account yet. It is kept.} other {# have changes that aren't in your account yet. They are kept.}}",
+    "backupsClear": "Remove saved copies",
+    "backupsClearNote": "Removing saved copies only forgets their undo history after a reload. Your drafts stay in your account.",
+    "backupsCleared": "Freed {size}. Unsaved changes were kept.",
+    "backupsNothing": "Nothing to remove. Unsaved changes stay until they reach your account.",
+    "backupsBrowserNote": "Clearing this browser's site data for Arx Clips also removes these copies and signs you out. Only do that once every open clip says “All changes saved”.",
+    "done": "Done"
   }
 }

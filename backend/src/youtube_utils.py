@@ -6,6 +6,9 @@ Optimized for free yt-dlp downloads with optional Apify fallback.
 import asyncio
 from datetime import datetime
 import logging
+import math
+import json
+import uuid
 import re
 import time
 from pathlib import Path
@@ -17,6 +20,7 @@ import yt_dlp
 
 from .apify_youtube_downloader import ApifyDownloadError, download_video_via_apify
 from .config import get_config
+from .download_progress import DownloadRecovery, report_download_recovery
 from .media.ffmpeg import ffprobe_video_size
 from .youtube_proxy import (
     YOUTUBE_DOWNLOAD_PROVIDER_YTDLP_PROXY,
@@ -24,8 +28,14 @@ from .youtube_proxy import (
     DownloadBudgetExceeded,
     base_proxy_params,
     download_full_with_proxy,
+    extract_video_info_with_proxy,
+    extract_video_info,
+    YouTubeDownloadError,
+    YouTubeGeoRestrictedError,
+    is_geo_restricted_error,
     log_youtube_attempt,
     proxy_configured,
+    public_download_error,
     redact_secrets,
     video_format_selector,
 )
@@ -143,7 +153,19 @@ def _empty_video_info(video_id: Optional[str] = None) -> Dict[str, Any]:
         "resolution": None,
         "fps": None,
         "filesize": None,
+        "age_restricted": False,
     }
+
+
+def has_verified_duration(video_info: Optional[Dict[str, Any]]) -> bool:
+    """A finite, positive length. Live and upcoming streams report 0 (P0D)."""
+    duration = (video_info or {}).get("duration")
+    return (
+        not isinstance(duration, bool)
+        and isinstance(duration, (int, float))
+        and math.isfinite(duration)
+        and duration > 0
+    )
 
 
 def _parse_iso8601_duration_to_seconds(value: str) -> int:
@@ -234,47 +256,60 @@ def _remove_cached_downloads(temp_dir: Path, video_id: str) -> None:
             logger.warning("Failed to remove stale cache file %s: %s", cached_file, exc)
 
 
+_YOUTUBE_ID = re.compile(r"[A-Za-z0-9_-]{11}")
+_YOUTUBE_PATH_MARKERS = {"embed", "shorts", "live", "v"}
+
+
+def _is_youtube_host(host: str) -> bool:
+    host = host.lower().removeprefix("www.")
+    return (
+        host in {"youtu.be", "youtube.com", "youtube-nocookie.com"}
+        or host.endswith(".youtube.com")
+        or host.endswith(".youtube-nocookie.com")
+    )
+
+
 def get_youtube_video_id(url: str) -> Optional[str]:
     """
-    Extract YouTube video ID from various URL formats.
-    Supports standard, short, embed, and mobile URLs.
+    Extract the 11-character video id from a YouTube link.
+
+    Mirrors ``frontend/src/lib/youtube-url.ts``: watch (``v=`` anywhere in the
+    query), youtu.be share, shorts, live, embed and ``/v/`` paths on
+    youtube.com, its subdomains (www, m, music) and youtube-nocookie.com.
+    Only the host decides, so a YouTube link inside another site's query
+    string is not a YouTube source.
     """
     if not isinstance(url, str) or not url.strip():
         return None
 
     url = url.strip()
-
-    # Comprehensive regex patterns for different YouTube URL formats
-    patterns = [
-        r"(?:youtube\.com/(?:.*v=|v/|embed/|shorts/)|youtu\.be/)([A-Za-z0-9_-]{11})",
-        r"youtube\.com/watch\?v=([A-Za-z0-9_-]{11})",
-        r"youtube\.com/embed/([A-Za-z0-9_-]{11})",
-        r"youtube\.com/v/([A-Za-z0-9_-]{11})",
-        r"youtu\.be/([A-Za-z0-9_-]{11})",
-        r"youtube\.com/shorts/([A-Za-z0-9_-]{11})",
-        r"m\.youtube\.com/watch\?v=([A-Za-z0-9_-]{11})",
-    ]
-
-    for pattern in patterns:
-        match = re.search(pattern, url, re.IGNORECASE)
-        if match:
-            video_id = match.group(1)
-            # Validate video ID length (YouTube IDs are always 11 characters)
-            if len(video_id) == 11:
-                return video_id
-
-    # Fallback: parse query parameters
+    if "://" not in url:
+        url = f"https://{url}"
     try:
-        parsed_url = urlparse(url)
-        if "youtube.com" in parsed_url.netloc.lower():
-            query = parse_qs(parsed_url.query)
-            video_ids = query.get("v")
-            if video_ids and len(video_ids[0]) == 11:
-                return video_ids[0]
-    except Exception as e:
-        logger.warning(f"Error parsing URL query parameters: {e}")
+        parsed = urlparse(url)
+        host = parsed.hostname or ""
+    except ValueError:
+        return None
+    if parsed.scheme.lower() not in {"http", "https"} or not _is_youtube_host(host):
+        return None
 
-    return None
+    parts = [part for part in parsed.path.split("/") if part]
+    if host.lower().removeprefix("www.") == "youtu.be":
+        candidate = parts[0] if parts else None
+    else:
+        candidate = next(
+            (value for value in parse_qs(parsed.query).get("v", []) if _YOUTUBE_ID.fullmatch(value)),
+            None,
+        )
+        if not candidate and len(parts) >= 2 and parts[0].lower() in _YOUTUBE_PATH_MARKERS:
+            candidate = parts[1]
+    return candidate if candidate and _YOUTUBE_ID.fullmatch(candidate) else None
+
+
+def canonical_youtube_url(url: str) -> Optional[str]:
+    """``https://www.youtube.com/watch?v=ID`` for any supported YouTube link, else None."""
+    video_id = get_youtube_video_id(url)
+    return f"https://www.youtube.com/watch?v={video_id}" if video_id else None
 
 
 def validate_youtube_url(url: str) -> bool:
@@ -283,14 +318,28 @@ def validate_youtube_url(url: str) -> bool:
     return video_id is not None
 
 
-def _fetch_video_info_with_ytdlp(url: str, task_id: Optional[str] = None) -> Dict[str, Any]:
+def _fetch_video_info_with_ytdlp(
+    url: str, task_id: Optional[str] = None, *,
+    budget: Optional[ByteBudget] = None, deadline: Optional[float] = None,
+) -> Dict[str, Any]:
     video_id = get_youtube_video_id(url)
     if not video_id:
         raise ValueError(f"Invalid YouTube URL: {url}")
 
-    ydl_opts = _build_info_options(task_id)
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(url, download=False)
+    if proxy_configured():
+        # Duration preflight must recover regions too, including self-hosted
+        # deployments without the independent YouTube Data API configured.
+        info = extract_video_info_with_proxy(
+            url, video_id, task_id=task_id, budget=budget, deadline=deadline,
+        )
+    else:
+        ydl_opts = _build_info_options(task_id)
+        if deadline is not None:
+            ydl_opts["_youtube_deadline"] = deadline
+            info = extract_video_info(url, ydl_opts)
+        else:
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                info = ydl.extract_info(url, download=False)
 
     return {
         "id": info.get("id"),
@@ -306,10 +355,13 @@ def _fetch_video_info_with_ytdlp(url: str, task_id: Optional[str] = None) -> Dic
         "resolution": info.get("resolution"),
         "fps": info.get("fps"),
         "filesize": info.get("filesize"),
+        "age_restricted": (_parse_optional_int(info.get("age_limit")) or 0) >= 18,
     }
 
 
-def _fetch_video_info_with_youtube_data_api(url: str) -> Dict[str, Any]:
+def _fetch_video_info_with_youtube_data_api(
+    url: str, *, deadline: Optional[float] = None,
+) -> Dict[str, Any]:
     video_id = get_youtube_video_id(url)
     if not video_id:
         raise ValueError(f"Invalid YouTube URL: {url}")
@@ -319,6 +371,14 @@ def _fetch_video_info_with_youtube_data_api(url: str) -> Dict[str, Any]:
     if not api_key:
         raise ValueError("Missing YOUTUBE_DATA_API_KEY and GOOGLE_API_KEY")
 
+    timeout = (10, 30)
+    if deadline is not None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("YouTube metadata deadline exceeded")
+        # Divide the remaining allowance between connection and read-idle
+        # timeouts. Check elapsed time too; these are not total wall-clock limits.
+        timeout = (min(10, remaining / 2), min(30, remaining / 2))
     response = requests.get(
         YOUTUBE_DATA_API_URL,
         params={
@@ -329,14 +389,16 @@ def _fetch_video_info_with_youtube_data_api(url: str) -> Dict[str, Any]:
                 "items(id,"
                 "snippet(title,description,channelTitle,publishedAt,"
                 "thumbnails(default(url),medium(url),high(url),standard(url),maxres(url))),"
-                "contentDetails(duration),"
+                "contentDetails(duration,contentRating(ytRating)),"
                 "statistics(viewCount,likeCount))"
             ),
         },
-        timeout=(10, 30),
+        timeout=timeout,
     )
     response.raise_for_status()
     payload = response.json()
+    if deadline is not None and time.monotonic() >= deadline:
+        raise TimeoutError("YouTube metadata deadline exceeded")
     items = payload.get("items") or []
     if not items:
         raise ValueError(f"No YouTube Data API results for video {video_id}")
@@ -344,20 +406,21 @@ def _fetch_video_info_with_youtube_data_api(url: str) -> Dict[str, Any]:
     item = items[0]
     snippet = item.get("snippet") or {}
     content_details = item.get("contentDetails") or {}
+    raw_duration = content_details.get("duration")
+    yt_rating = (content_details.get("contentRating") or {}).get("ytRating")
     statistics = item.get("statistics") or {}
     normalized = _empty_video_info(item.get("id") or video_id)
     normalized.update(
         {
             "title": snippet.get("title"),
             "description": snippet.get("description", ""),
-            "duration": _parse_iso8601_duration_to_seconds(
-                content_details.get("duration", "")
-            ),
+            "duration": _parse_iso8601_duration_to_seconds(raw_duration) if raw_duration is not None else None,
             "uploader": snippet.get("channelTitle"),
             "upload_date": _normalize_upload_date(snippet.get("publishedAt")),
             "view_count": _parse_optional_int(statistics.get("viewCount")),
             "like_count": _parse_optional_int(statistics.get("likeCount")),
             "thumbnail": _pick_best_thumbnail(snippet.get("thumbnails")),
+            "age_restricted": yt_rating == "ytAgeRestricted",
         }
     )
     return normalized
@@ -373,13 +436,24 @@ def fetch_video_info(url: str) -> Optional[Dict[str, Any]]:
 async def async_get_youtube_video_info(
     url: str,
     task_id: Optional[str] = None,
+    *,
+    budget: Optional[ByteBudget] = None,
+    deadline: Optional[float] = None,
 ) -> Optional[Dict[str, Any]]:
-    return await asyncio.to_thread(get_youtube_video_info, url, task_id)
+    if deadline is None:
+        deadline = time.monotonic() + get_config().youtube_preflight_timeout_seconds
+    return await asyncio.to_thread(
+        get_youtube_video_info, url, task_id, budget=budget, deadline=deadline,
+    )
 
 
 def get_youtube_video_info(
     url: str,
     task_id: Optional[str] = None,
+    *,
+    errors: Optional[list[str]] = None,
+    budget: Optional[ByteBudget] = None,
+    deadline: Optional[float] = None,
 ) -> Optional[Dict[str, Any]]:
     video_id = get_youtube_video_id(url)
     if not video_id:
@@ -395,18 +469,43 @@ def get_youtube_video_info(
     )
     providers = [primary_provider, secondary_provider]
     last_error: Optional[Exception] = None
+    geo_error: Optional[Exception] = None
+    # A result without a usable length. The other provider gets one try
+    # (same deadline) before this is returned and the caller fails closed.
+    incomplete: Optional[Dict[str, Any]] = None
 
     for index, provider in enumerate(providers):
         try:
+            options = {}
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("YouTube metadata deadline exceeded")
+                usable_providers = sum(
+                    candidate != YOUTUBE_METADATA_PROVIDER_DATA_API
+                    or bool(config.resolve_youtube_data_api_key())
+                    for candidate in providers[index:]
+                )
+                options["deadline"] = time.monotonic() + remaining / max(1, usable_providers)
             if provider == YOUTUBE_METADATA_PROVIDER_DATA_API:
-                video_info = _fetch_video_info_with_youtube_data_api(url)
+                video_info = _fetch_video_info_with_youtube_data_api(url, **options)
             else:
+                if budget is not None:
+                    options["budget"] = budget
                 video_info = (
-                    _fetch_video_info_with_ytdlp(url, task_id)
+                    _fetch_video_info_with_ytdlp(url, task_id, **options)
                     if task_id
-                    else _fetch_video_info_with_ytdlp(url)
+                    else _fetch_video_info_with_ytdlp(url, **options)
                 )
 
+            if not has_verified_duration(video_info):
+                logger.warning(
+                    "YouTube metadata provider %s returned no duration for %s",
+                    provider,
+                    video_id,
+                )
+                incomplete = incomplete or video_info
+                continue
             if index == 0:
                 logger.info(
                     "Fetched YouTube metadata for %s using primary provider %s",
@@ -422,6 +521,8 @@ def get_youtube_video_info(
             return video_info
         except Exception as exc:
             last_error = exc
+            if is_geo_restricted_error(exc):
+                geo_error = exc
             if index == 0:
                 logger.warning(
                     "Primary YouTube metadata provider %s failed for %s: %s. Trying %s.",
@@ -438,8 +539,16 @@ def get_youtube_video_info(
                     exc,
                 )
 
+    if incomplete is not None and geo_error is None:
+        return incomplete
     if last_error:
         logger.warning("YouTube video info fetch failed for %s: %s", video_id, last_error)
+        if errors is not None:
+            errors.append(public_download_error(last_error))
+    if deadline is not None and time.monotonic() >= deadline:
+        raise TimeoutError("YouTube metadata deadline exceeded") from last_error
+    if geo_error is not None:
+        raise YouTubeGeoRestrictedError() from geo_error
     return None
 
 
@@ -530,19 +639,8 @@ def _download_youtube_video_with_ytdlp(
         return None
 
     downloader = YouTubeDownloader()
-    video_info = get_youtube_video_info(
-        url,
-        task_id=task_id,
-    )
-    if not video_info:
-        logger.error(f"Could not retrieve video information for: {url}")
-        return None
-
-    logger.info(f"Video: '{video_info.get('title')}' ({video_info.get('duration')}s)")
-
-    duration = video_info.get("duration", 0)
-    if duration > 3600:
-        logger.warning(f"Video duration ({duration}s) exceeds recommended limit")
+    # This is the independent datacenter fallback. yt-dlp extracts metadata
+    # during download; a separate proxied lookup must not gate this route.
 
     last_error: Optional[str] = None
 
@@ -588,6 +686,10 @@ def _download_youtube_video_with_ytdlp(
             logger.warning("No video file found after download attempt %s", attempt + 1)
 
         except yt_dlp.utils.DownloadError as e:
+            # Retrying the same datacenter cannot change a country restriction.
+            # Let independent download providers try their own regions instead.
+            if is_geo_restricted_error(e):
+                raise YouTubeGeoRestrictedError() from e
             last_error = str(e)
             logger.warning("Download attempt %s failed: %s", attempt + 1, e)
             if attempt < max_retries - 1:
@@ -598,6 +700,8 @@ def _download_youtube_video_with_ytdlp(
                 logger.error("All download attempts failed")
 
         except Exception as e:
+            if is_geo_restricted_error(e):
+                raise YouTubeGeoRestrictedError() from e
             last_error = str(e)
             logger.error(
                 "Unexpected error during download attempt %s: %s",
@@ -613,6 +717,7 @@ def _download_youtube_video_with_ytdlp(
 
     if last_error:
         logger.error("All download attempts failed for %s: %s", url, last_error)
+        raise YouTubeDownloadError(public_download_error(last_error))
 
     return None
 
@@ -657,13 +762,15 @@ def download_youtube_video(
     *,
     budget: Optional[ByteBudget] = None,
     skip_proxy: bool = False,
+    errors: Optional[list[str]] = None,
 ) -> Optional[Path]:
     """
     Download a full YouTube video using the configured provider chain.
 
     When ``YOUTUBE_PROXY_URL`` is set, a 1080p yt-dlp download through that
     proxy is attempted first. The clip pipeline prefers audio-then-sections
-    and uses this full-file chain only as a fallback.
+    and uses this full-file chain only as a fallback. ``errors`` collects each
+    provider's failure reason (redacted) for callers that report it.
     """
     logger.info("Starting YouTube download: %s", url)
 
@@ -677,8 +784,21 @@ def download_youtube_video(
 
     config = get_config()
     job_budget = budget or ByteBudget(getattr(config, "youtube_download_max_bytes", 2_000_000_000))
+    geo_error: Optional[BaseException] = None
+    attempted_providers = 0
 
     for provider in _provider_order(config, skip_proxy=skip_proxy):
+        if provider == YOUTUBE_DOWNLOAD_PROVIDER_RAPIDAPI and not config.rapidapi_youtube_api_key:
+            continue
+        if provider == YOUTUBE_DOWNLOAD_PROVIDER_APIFY and not config.apify_api_token:
+            logger.info("APIFY_API_TOKEN not set; skipping Apify download for %s", url)
+            continue
+        if attempted_providers or skip_proxy:
+            report_download_recovery(
+                DownloadRecovery.ANOTHER_BACKUP if attempted_providers > (0 if skip_proxy else 1)
+                else DownloadRecovery.BACKUP
+            )
+        attempted_providers += 1
         before = job_budget.snapshot()
         try:
             if provider == YOUTUBE_DOWNLOAD_PROVIDER_YTDLP_PROXY:
@@ -686,8 +806,6 @@ def download_youtube_video(
                     url, video_id, downloader.temp_dir, task_id=task_id, budget=job_budget, quality=quality,
                 )
             elif provider == YOUTUBE_DOWNLOAD_PROVIDER_RAPIDAPI:
-                if not config.rapidapi_youtube_api_key:
-                    continue
                 downloaded_path = download_video_via_rapidapi(
                     video_id, downloader.temp_dir, config.rapidapi_youtube_api_key,
                     quality=_resolve_apify_quality(url, quality),
@@ -696,23 +814,28 @@ def download_youtube_video(
             elif provider == YOUTUBE_DOWNLOAD_PROVIDER_YTDLP:
                 downloaded_path = _download_youtube_video_with_ytdlp(url, max_retries, task_id, quality)
             else:
-                if not config.apify_api_token:
-                    logger.info("APIFY_API_TOKEN not set; skipping Apify download for %s", url)
-                    continue
                 downloaded_path = download_youtube_video_with_apify(url, video_id, quality)
         except DownloadBudgetExceeded as exc:
             _note_attempt(provider, video_id, task_id, job_budget, before, outcome="failure", error=str(exc))
             raise
         except ApifyDownloadError as exc:
             _note_attempt(provider, video_id, task_id, job_budget, before, outcome="failure", error=str(exc))
+            if errors is not None:
+                errors.append(public_download_error(exc))
             if exc.permanent:
+                if geo_error is not None:
+                    raise YouTubeGeoRestrictedError() from geo_error
                 return None
             continue
         except Exception as exc:
+            if is_geo_restricted_error(exc):
+                geo_error = exc
             _note_attempt(provider, video_id, task_id, job_budget, before, outcome="failure", error=str(exc))
             logger.warning(
                 "%s download failed for %s: %s", provider, url, redact_secrets(str(exc)),
             )
+            if errors is not None:
+                errors.append(public_download_error(exc))
             continue
 
         if not downloaded_path:
@@ -740,6 +863,8 @@ def download_youtube_video(
         return downloaded_path
 
     logger.error("All YouTube download providers failed for %s", url)
+    if geo_error is not None:
+        raise YouTubeGeoRestrictedError() from geo_error
     return None
 
 
@@ -817,11 +942,30 @@ def cleanup_downloaded_files(video_id: str, source_path: Optional[Path] = None):
 
     temp_dir = Path(get_config().temp_dir)
     provider_dir = False
-    if source_path is not None and source_path.parent.name.startswith((f"apify-{video_id}-", f"rapidapi-{video_id}-")):
+    if source_path is not None and source_path.parent.name.startswith((f"apify-{video_id}-", f"rapidapi-{video_id}-", f"proxy-{video_id}-")):
         candidate = source_path.parent.resolve()
         if candidate.parent != temp_dir.resolve():
             logger.warning("Refusing source cleanup outside the configured download directory")
             return
+        if candidate.name.startswith(f"proxy-{video_id}-"):
+            # A proxy attempt now owns a unique directory. Retain reusable
+            # timings at the stable per-video path before removing that media.
+            sidecar = source_path.with_suffix(".transcript_cache.json")
+            canonical = temp_dir / f"{video_id}.transcript_cache.json"
+            temporary = canonical.with_name(f".{canonical.name}.{uuid.uuid4().hex}.tmp")
+            try:
+                payload = json.loads(sidecar.read_text(encoding="utf-8"))
+                if isinstance(payload, dict) and isinstance(payload.get("words"), list) and payload["words"]:
+                    temporary.write_text(json.dumps(payload), encoding="utf-8")
+                    temporary.replace(canonical)
+                    sidecar.unlink(missing_ok=True)
+            except (OSError, ValueError):
+                pass  # Keep any existing sidecar if canonical persistence fails.
+            finally:
+                try:
+                    temporary.unlink(missing_ok=True)
+                except OSError:
+                    logger.warning("Could not remove temporary transcript sidecar for %s", video_id)
         temp_dir = candidate
         provider_dir = True
 

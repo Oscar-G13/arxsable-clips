@@ -242,6 +242,7 @@ def test_cached_full_file_skips_the_downloader(tmp_path, monkeypatch):
             "video_id": VIDEO_ID,
             "audio": None,
             "full": "full.mp4",
+            "full_height": 1080,
             "ranges": [],
         }))
 
@@ -272,7 +273,7 @@ def test_extending_a_range_fetches_only_the_gap(tmp_path, monkeypatch):
         "audio": None,
         "full": None,
         "ranges": [{"start": 0, "end": 30, "file": piece.name, "bytes": 6}],
-        "audio_policy": "original-v1",
+        "audio_policy": "original-v2",
     }))
     calls = []
 
@@ -429,7 +430,7 @@ def test_proxy_deadline_stops_new_requests_and_slow_progress(monkeypatch):
     with pytest.raises(proxy.DownloadDeadlineExceeded):
         with proxy._proxy_client({'_youtube_deadline': 103}):
             pytest.fail('Expired downloader entered')
-    monkeypatch.setattr(proxy, 'base_proxy_params', lambda *a: {})
+    monkeypatch.setattr(proxy, 'base_proxy_params', lambda *a, **kw: {})
     options = proxy.download_options(None, 'abcdefghijk', ByteBudget(10000))
     now[0] += 301
     with pytest.raises(proxy.DownloadDeadlineExceeded):

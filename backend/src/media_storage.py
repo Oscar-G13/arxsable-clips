@@ -126,7 +126,31 @@ class MediaStorage:
                     aws_secret_access_key=self.config.media_s3_secret_key,
                     aws_session_token=self.config.media_s3_session_token,
                 )
-            self._client = boto3.client("s3", **options)
+            if getattr(self.config, "media_fallback_enabled", False):
+                from .media_replication import ReplicatedMediaClient
+
+                options["config"] = BotoConfig(
+                    signature_version="s3v4", connect_timeout=3, read_timeout=15,
+                    retries={"mode": "standard", "total_max_attempts": 2},
+                )
+                primary = boto3.client("s3", **options)
+                fallback = boto3.client(
+                    "s3", region_name=self.config.media_fallback_region,
+                    endpoint_url=self.config.media_fallback_endpoint,
+                    aws_access_key_id=self.config.media_fallback_access_key,
+                    aws_secret_access_key=self.config.media_fallback_secret_key,
+                    config=BotoConfig(signature_version="s3v4", connect_timeout=3, read_timeout=15,
+                                      retries={"mode": "standard", "total_max_attempts": 2},
+                                      request_checksum_calculation="when_required",
+                                      response_checksum_validation="when_required"),
+                )
+                self._client = ReplicatedMediaClient(
+                    primary, fallback, self.bucket, self.config.media_fallback_bucket,
+                    self.config.temp_dir, failover=self.config.media_failover_enabled,
+                    preferred_store=self.config.media_preferred_store,
+                )
+            else:
+                self._client = boto3.client("s3", **options)
         return self._client
 
     def key(self, *parts: str) -> str:
@@ -152,14 +176,15 @@ class MediaStorage:
             raise ValueError("Invalid S3 upload reference")
         return self.reference(self.key("sources", relative))
 
-    def validate_source(self, upload_url: str, user_id: str) -> str:
+    def validate_source(self, upload_url: str, user_id: str, *, expected_size: int | None = None) -> str:
         reference = self.source_reference(upload_url)
         if not self.parse(reference).startswith(self.key("sources", owner_key(user_id)) + "/"):
             raise ValueError("Uploaded video does not belong to this user")
         metadata = self.client.head_object(Bucket=self.bucket, Key=self.parse(reference))
         size = metadata["ContentLength"]
         expected = metadata.get("Metadata", {}).get("expected-size")
-        if size <= 0 or (expected and size != int(expected)):
+        if (size <= 0 or (expected and size != int(expected))
+                or (expected_size is not None and size != expected_size)):
             raise ValueError("Uploaded video has an invalid size")
         if size > self.config.max_video_upload_bytes:
             raise ValueError(upload_too_large_detail(self.config.max_video_upload_bytes))
@@ -210,7 +235,12 @@ class MediaStorage:
     def _download(self, key: str, path: Path, *, optional=False):
         temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.part")
         try:
-            self.client.download_file(self.bucket, key, str(temporary))
+            from .media_replication import ReplicatedMediaClient
+
+            if isinstance(self.client, ReplicatedMediaClient):
+                self.client.download_file(self.bucket, key, str(temporary), optional=optional)
+            else:
+                self.client.download_file(self.bucket, key, str(temporary))
             temporary.replace(path)
             return True
         except ClientError as exc:
@@ -286,27 +316,51 @@ class MediaStorage:
             yield self.local_path(reference, metadata_only=metadata_only)
 
     def save_source_metadata(self, path: Path):
+        # A media-cache directory has one `.reference`. An uploads directory
+        # holds many videos, each with its own `.s3ref` written at ingest.
         marker = path.parent / ".reference"
+        per_file = not marker.exists()
+        if per_file:
+            marker = path.with_name(f".{path.name}.s3ref")
         if not self.bucket or not marker.exists():
             return
-        key = self.parse(marker.read_text())
+        raw = marker.read_text() if not per_file else marker.read_text().strip()
+        key = self.parse(raw)
         if not key.startswith(self.key("sources") + "/"):
             return
         sidecars = [path.with_suffix(s) for s in SIDECARS if path.with_suffix(s).exists()]
+        pending = path.parent / ".metadata-pending" if not per_file else path.with_name(f".{path.name}.metadata-pending")
         if not sidecars:
+            if per_file:
+                pending.unlink(missing_ok=True)
             return
-        pending = path.parent / ".metadata-pending"
         pending.touch()
-        with (path.parent / ".download").open("a") as handle:
+        lock = path.parent / ".download" if not per_file else path.with_name(f".{path.name}.metadata.lock")
+        with lock.open("a") as handle:
             fcntl.flock(handle, fcntl.LOCK_EX)
             for sidecar in sidecars:
                 self.upload_file(sidecar, str(PurePosixPath(key).with_suffix(sidecar.name.removeprefix(path.stem))))
             pending.unlink(missing_ok=True)
 
     def sync_source_metadata(self):
-        root = Path(self.config.temp_dir) / "media-cache"
-        if not self.bucket or not root.exists():
+        if not self.bucket:
             return
+        root = Path(self.config.temp_dir) / "media-cache"
+        if root.exists():
+            self._sync_cached_source_metadata(root)
+        uploads = Path(self.config.temp_dir) / "uploads"
+        if not uploads.is_dir():
+            return
+        for pending in uploads.glob(".*.metadata-pending"):
+            filename = pending.name[1:].removesuffix(".metadata-pending")
+            if not filename or filename != Path(filename).name:
+                continue
+            try:
+                self.save_source_metadata(uploads / filename)
+            except STORAGE_ERRORS + (ValueError,):
+                logging.getLogger(__name__).warning("Source metadata upload will retry")
+
+    def _sync_cached_source_metadata(self, root: Path):
         for directory in root.iterdir():
             marker = directory / ".reference"
             if not (directory / ".metadata-pending").exists() or not marker.exists():
@@ -339,6 +393,28 @@ class MediaStorage:
             "Bucket": self.bucket, "Key": self.parse(reference),
             "ResponseContentDisposition": f'{"attachment" if attachment else "inline"}; filename="{safe_name}"',
         }, ExpiresIn=expires_in or self.config.media_url_ttl_seconds)
+
+    def object_size(self, reference: str) -> int | None:
+        """Byte size of a stored object, or None when it is missing."""
+        try:
+            key = self.parse(reference)
+        except ValueError:
+            return None
+        try:
+            return int(self.client.head_object(Bucket=self.bucket, Key=key)["ContentLength"])
+        except ClientError as exc:
+            if exc.response["Error"]["Code"] in {"404", "NoSuchKey", "NotFound"}:
+                return None
+            raise
+
+    def open_object(self, reference: str):
+        """Streaming body of a stored object (``read(n)``/``close()``), not cached locally."""
+        return self.client.get_object(Bucket=self.bucket, Key=self.parse(reference))["Body"]
+
+    def fetch(self, reference: str, path: Path) -> bool:
+        """Download one object to ``path``. False when it does not exist."""
+        path.parent.mkdir(parents=True, exist_ok=True)
+        return self._download(self.parse(reference), path, optional=True)
 
     def exists(self, reference: str) -> bool:
         try:
@@ -390,10 +466,16 @@ class MediaStorage:
         downloads use the capped object so the worker does not transcode the
         same oversized upload on every edit.
         """
+        # A cache directory has one `.reference`. An uploads directory holds many
+        # files, so each one keeps its own sidecar written at ingest time.
         marker = path.parent / ".reference"
-        if not self.enabled or not marker.is_file():
+        reference = marker.read_text().strip() if marker.is_file() else ""
+        if not reference:
+            sidecar = path.with_name(f".{path.name}.s3ref")
+            reference = sidecar.read_text().strip() if sidecar.is_file() else ""
+        if not self.enabled or not reference:
             return
-        key = self.parse(marker.read_text())
+        key = self.parse(reference)
         capped = self.capped_source_key(key)
         if not capped:
             return
@@ -490,8 +572,9 @@ class MediaStorage:
         if sum(seen.values()) != size:
             raise ValueError("Uploaded video has an invalid size")
 
-    def complete_upload(self, user_id: str, payload: dict, *, size: int | None = None):
-        key = self.owned_upload_key(payload["video_path"], user_id)
+    @staticmethod
+    def completion_parts(payload: dict, *, size: int | None = None) -> list[dict]:
+        """The ``parts`` of a complete request, checked for shape and count."""
         parts = payload["parts"]
         if (not isinstance(parts, list) or not parts or len(parts) > 10000
                 or any(not isinstance(p, dict) or type(p.get("partNumber")) is not int for p in parts)
@@ -500,8 +583,27 @@ class MediaStorage:
             raise ValueError("Invalid multipart upload parts")
         if size is not None and len(parts) != (size + PART_BYTES - 1) // PART_BYTES:
             raise ValueError("Multipart upload does not contain every expected part")
+        return parts
+
+    def complete_upload(self, user_id: str, payload: dict, *, size: int | None = None):
+        """Complete a multipart upload. Repeating it after success is safe.
+
+        When the multipart session is already gone, an earlier attempt either
+        completed it (and only its response was lost) or it was aborted. The
+        stored object then answers: it must exist, sit under this user's
+        prefix, and have exactly the authorized size. Callers that need the
+        retry to name the same parts compare that themselves (the API records
+        a digest of the parts before completing).
+        """
+        key = self.owned_upload_key(payload["video_path"], user_id)
+        parts = self.completion_parts(payload, size=size)
         if size is not None:
-            self._require_declared_part_sizes(key, payload["uploadId"], size)
+            try:
+                self._require_declared_part_sizes(key, payload["uploadId"], size)
+            except ClientError as exc:
+                if exc.response["Error"]["Code"] != "NoSuchUpload":
+                    raise
+                return self._completed_upload(user_id, payload["video_path"], key, size)
         try:
             self.client.complete_multipart_upload(Bucket=self.bucket, Key=key, UploadId=payload["uploadId"],
                 MultipartUpload={"Parts": [{"PartNumber": p["partNumber"], "ETag": p["etag"]} for p in parts]})
@@ -510,8 +612,12 @@ class MediaStorage:
             # the completed object remains, but the multipart session is gone.
             if exc.response["Error"]["Code"] != "NoSuchUpload":
                 raise
+        return self._completed_upload(user_id, payload["video_path"], key, size)
+
+    def _completed_upload(self, user_id: str, video_path: str, key: str, size: int | None):
+        """Check the completed object, deleting it if it isn't the authorized upload."""
         try:
-            self.validate_source(payload["video_path"], user_id)
+            self.validate_source(video_path, user_id, expected_size=size)
         except ValueError:
             self.client.delete_object(Bucket=self.bucket, Key=key)
             raise
@@ -519,7 +625,7 @@ class MediaStorage:
             if exc.response["Error"]["Code"] in {"404", "NoSuchKey", "NotFound"}:
                 raise ValueError("Upload is unavailable; restart the upload") from None
             raise
-        return {"video_path": payload["video_path"]}
+        return {"video_path": video_path}
 
     def abort_upload(self, user_id: str, payload: dict):
         try:
@@ -557,41 +663,41 @@ class MediaStorage:
             for suffix in SIDECARS:
                 path.with_suffix(suffix).unlink(missing_ok=True)
             path.with_name(f"{path.stem}.transcription.mp3").unlink(missing_ok=True)
+            path.with_name(f".{path.name}.s3ref").unlink(missing_ok=True)
+            path.with_name(f".{path.name}.persist.lock").unlink(missing_ok=True)
+            path.with_name(f".{path.name}.metadata-pending").unlink(missing_ok=True)
+            path.with_name(f".{path.name}.metadata.lock").unlink(missing_ok=True)
 
     def editor_reference(self, directory: Path, filename: str = "") -> str:
         return self.reference(self.key("editor", directory.name, filename).rstrip("/"))
 
-    def save_editor(self, directory: Path, *, metadata_only=False, blocking=True):
+    def _editor_stamps(self, directory: Path) -> dict:
+        manifest = directory / ".s3-manifest"
+        return json.loads(manifest.read_text()) if manifest.exists() else {}
+
+    def _stamp_editor_file(self, directory: Path, stamps: dict, path: Path):
+        # The cache sweeper only evicts a file whose stamp shows this exact
+        # content is in object storage.
+        stat = path.stat()
+        stamps[path.name] = [stat.st_size, stat.st_mtime_ns]
+        atomic_json(directory / ".s3-manifest", stamps)
+
+    def publish_editor_media(self, directory: Path, names=("clean.mp4", "layout.mp4", "thumbnails.jpg")):
+        """Upload a prepared session's media.
+
+        The caller marks the session ready only after this returns, so any
+        machine that sees a ready session can fetch what it needs to render.
+        """
         if not self.enabled:
             return
-        directory.mkdir(parents=True, exist_ok=True)
         with (directory / ".sync").open("a") as lock:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
-            except BlockingIOError:
-                return
-            manifest = directory / ".s3-manifest"
-            stamps = json.loads(manifest.read_text()) if manifest.exists() else {}
-            for path in sorted(directory.iterdir(), key=lambda p: (p.suffix != ".json", p.name)):
-                if not path.is_file() or path.name.startswith(".") or path.suffix not in {".json", ".jpg", ".mp4"}:
-                    continue
-                if metadata_only and path.suffix != ".json":
-                    continue
-                if path.name.startswith("export-") and path.suffix == ".mp4":
-                    job = directory / f"job-{path.stem.removeprefix('export-')}.json"
-                    if not job.exists() or json.loads(job.read_text()).get("status") != "completed":
-                        continue
-                if path.name == "clean.mp4":
-                    asset = directory / "asset.json"
-                    if not asset.exists() or json.loads(asset.read_text()).get("status") != "ready":
-                        continue
-                stat = path.stat()
-                stamp = [stat.st_size, stat.st_mtime_ns]
-                if stamps.get(path.name) == stamp:
-                    continue
-                self.upload_file(path, self.parse(self.editor_reference(directory, path.name)))
-                stamps[path.name] = stamp
-                atomic_json(manifest, stamps)
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            stamps = self._editor_stamps(directory)
+            for name in names:
+                path = directory / name
+                if path.is_file():
+                    self.upload_file(path, self.parse(self.editor_reference(directory, name)))
+                    self._stamp_editor_file(directory, stamps, path)
 
     def persist_editor_export(self, directory: Path, job_id: str):
         if not self.enabled:
@@ -599,69 +705,78 @@ class MediaStorage:
         path = directory / f"export-{job_id}.mp4"
         with (directory / ".sync").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            manifest = directory / ".s3-manifest"
-            stamps = json.loads(manifest.read_text()) if manifest.exists() else {}
             self.upload_file(path, self.parse(self.editor_reference(directory, path.name)))
-            stat = path.stat()
-            stamps[path.name] = [stat.st_size, stat.st_mtime_ns]
-            atomic_json(manifest, stamps)
+            self._stamp_editor_file(directory, self._editor_stamps(directory), path)
 
-    def restore_editor(self, directory: Path, *, media=False, s3_backed=False):
+    def restore_editor_media(self, directory: Path, *, has_layout=False, version: str | None = None):
+        """Put the session's source video into this machine's scratch directory.
+
+        The lease keeps the cache sweeper away until the surrounding render
+        finishes. The lock only orders processes on this machine that fill the
+        same directory; another machine has its own copy. ``version`` is the
+        session's ``mediaVersion``: a copy from an earlier preparation (the
+        session was rebuilt since) is replaced with the stored one.
+        """
         directory.mkdir(parents=True, exist_ok=True)
         leases = _workspace.get()
-        if media and leases is not None:
+        if leases is not None:
             with leases["lock"]:
                 if directory not in leases.setdefault("editors", {}):
                     handle = (directory / ".media-lease").open("a")
                     fcntl.flock(handle, fcntl.LOCK_SH)
                     leases["editors"][directory] = handle
         (directory / ".access").touch()
-        asset = directory / "asset.json"
-        if asset.exists():
-            ready = json.loads(asset.read_text()).get("status") == "ready"
-            if (not ready or all((directory / name).exists() for name in ("draft.json", "original.json"))) and (not media or (directory / "clean.mp4").exists()):
-                return
-        manifest = directory / ".s3-manifest"
-        if not self.bucket or (not self.enabled and not manifest.exists() and not s3_backed):
-            return
-        prefix = self.parse(self.editor_reference(directory)) + "/"
-        stamps = json.loads(manifest.read_text()) if manifest.exists() else {}
-        checked = directory / ".s3-checked"
-        if not media and checked.exists() and time.time() - checked.stat().st_mtime < 300:
-            return
-        # Shared local state is authoritative; avoid waiting on a video upload
-        # (or contacting S3) on every editor poll when the needed files exist.
-        if stamps and all((directory / name).exists() for name in stamps
-                          if not name.endswith(".mp4") or (media and name == "clean.mp4")):
+        wanted = ["clean.mp4"] + (["layout.mp4"] if has_layout else [])
+        marker = directory / ".media-version"
+
+        def outdated() -> bool:
+            return bool(version) and (not marker.exists() or marker.read_text(encoding="utf-8").strip() != version)
+
+        if not self.bucket or (not outdated() and all((directory / name).exists() for name in wanted)):
             return
         with (directory / ".sync").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            manifest = directory / ".s3-manifest"
-            stamps = json.loads(manifest.read_text()) if manifest.exists() else {}
+            stamps = self._editor_stamps(directory)
+            if outdated():
+                for name in ("clean.mp4", "layout.mp4", "layout.json", "thumbnails.jpg"):
+                    (directory / name).unlink(missing_ok=True)
+                    stamps.pop(name, None)
+                atomic_json(directory / ".s3-manifest", stamps)
+            for name in wanted:
+                path = directory / name
+                if path.exists():
+                    continue
+                if self._download(self.parse(self.editor_reference(directory, name)), path, optional=True):
+                    self._stamp_editor_file(directory, stamps, path)
+            if version and all((directory / name).exists() for name in wanted):
+                marker.write_text(version, encoding="utf-8")
+
+    def restore_legacy_editor_state(self, directory: Path, *, s3_backed=False):
+        """Fetch the JSON an earlier release kept beside the media in object storage.
+
+        Editor state now lives in the database. This only feeds the one-time
+        import of a session that has no row yet; files already on this disk
+        are newer than their object storage snapshot and are left alone.
+        """
+        directory.mkdir(parents=True, exist_ok=True)
+        if (directory / "asset.json").exists():
+            return
+        if not self.bucket or (not self.enabled and not s3_backed and not (directory / ".s3-manifest").exists()):
+            return
+        checked = directory / ".s3-checked"
+        if checked.exists() and time.time() - checked.stat().st_mtime < 300:
+            return
+        prefix = self.parse(self.editor_reference(directory)) + "/"
+        with (directory / ".sync").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
             for page in self.client.get_paginator("list_objects_v2").paginate(Bucket=self.bucket, Prefix=prefix):
                 for obj in page.get("Contents", []):
                     name = obj["Key"].removeprefix(prefix)
-                    if "/" in name or name.startswith(".") or not name:
+                    if "/" in name or name.startswith(".") or not name.endswith(".json"):
                         continue
-                    path = directory / name
-                    if path.exists() or (path.suffix == ".mp4" and (not media or name != "clean.mp4")):
-                        continue
-                    self._download(obj["Key"], path)
-                    stat = path.stat()
-                    stamps[path.name] = [stat.st_size, stat.st_mtime_ns]
-                    atomic_json(manifest, stamps)
+                    if not (directory / name).exists():
+                        self._download(obj["Key"], directory / name)
             checked.touch()
-
-    def sync_editor_drafts(self):
-        root = Path(self.config.temp_dir) / "editor"
-        if not self.enabled or not root.exists():
-            return
-        for directory in root.iterdir():
-            if directory.is_dir():
-                try:
-                    self.save_editor(directory, blocking=False)
-                except STORAGE_ERRORS:
-                    logging.getLogger(__name__).warning("Editor snapshot sync will retry")
 
     def sweep_cache(self):
         root = Path(self.config.temp_dir) / "media-cache"

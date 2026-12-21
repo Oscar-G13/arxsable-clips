@@ -47,6 +47,8 @@ class Config:
         # Optional separate model for the cross-window candidate rerank pass.
         self.rerank_llm = self._get_optional_env("RERANK_LLM") or self.llm
         self.assembly_ai_api_key = self._get_runtime_setting("ASSEMBLY_AI_API_KEY")
+        # An explicit deployment choice overrides the model for every processing mode.
+        self.assembly_ai_speech_model = os.getenv("ASSEMBLY_AI_SPEECH_MODEL", "").strip()
         self.assembly_ai_http_timeout_seconds = int(
             os.getenv("ASSEMBLY_AI_HTTP_TIMEOUT_SECONDS", "900")
         )
@@ -77,6 +79,11 @@ class Config:
         # download chain changes until this template is set.
         self.youtube_proxy_url = os.getenv("YOUTUBE_PROXY_URL", "").strip()
         self.youtube_proxy_timeout_seconds = self._get_int_env("YOUTUBE_PROXY_TIMEOUT_SECONDS", 300)
+        # Twitch/Kick: YOUTUBE_PROXY_TIMEOUT_SECONDS is how long a download may go
+        # without receiving data. This is the shortest overall cap for one call.
+        # A long VOD is allowed longer, up to an hour, while data is still arriving.
+        # Do not use the idle timeout as that cap.
+        self.stream_download_max_seconds = self._get_int_env("STREAM_DOWNLOAD_MAX_SECONDS", 2400)
         self.youtube_proxy_country = os.getenv("YOUTUBE_PROXY_COUNTRY", "").strip()
         self.youtube_pot_provider_url = os.getenv("YOUTUBE_POT_PROVIDER_URL", "").strip()
         self.youtube_download_max_bytes = self._get_int_env("YOUTUBE_DOWNLOAD_MAX_BYTES", 2_000_000_000)
@@ -139,6 +146,24 @@ class Config:
         self.media_s3_access_key = self._get_optional_env("MEDIA_S3_ACCESS_KEY_ID")
         self.media_s3_secret_key = self._get_optional_env("MEDIA_S3_SECRET_ACCESS_KEY")
         self.media_s3_session_token = self._get_optional_env("MEDIA_S3_SESSION_TOKEN")
+        self.media_fallback_bucket = self._get_optional_env("MEDIA_FALLBACK_BUCKET")
+        self.media_fallback_endpoint = self._get_optional_env("MEDIA_FALLBACK_ENDPOINT")
+        self.media_fallback_access_key = self._get_optional_env("MEDIA_FALLBACK_ACCESS_KEY_ID")
+        self.media_fallback_secret_key = self._get_optional_env("MEDIA_FALLBACK_SECRET_ACCESS_KEY")
+        self.media_fallback_region = os.getenv("MEDIA_FALLBACK_REGION", "auto")
+        fallback_values = (self.media_fallback_bucket, self.media_fallback_endpoint,
+                           self.media_fallback_access_key, self.media_fallback_secret_key)
+        if any(fallback_values) and not all(fallback_values):
+            raise ValueError("All MEDIA_FALLBACK bucket, endpoint and credentials are required")
+        self.media_fallback_enabled = all(fallback_values)
+        self.media_failover_enabled = self._get_bool_env("MEDIA_FAILOVER_ENABLED", False)
+        if self.media_failover_enabled and not self.media_fallback_enabled:
+            raise ValueError("MEDIA_FAILOVER_ENABLED requires MEDIA_FALLBACK configuration")
+        self.media_preferred_store = os.getenv("MEDIA_PREFERRED_STORE", "primary").strip().lower()
+        if self.media_preferred_store not in {"primary", "fallback"}:
+            raise ValueError("MEDIA_PREFERRED_STORE must be primary or fallback")
+        if self.media_preferred_store == "fallback" and not self.media_failover_enabled:
+            raise ValueError("MEDIA_PREFERRED_STORE=fallback requires MEDIA_FAILOVER_ENABLED")
         self.media_url_ttl_seconds = min(3600, max(60, int(os.getenv("MEDIA_URL_TTL_SECONDS", "900"))))
         self.media_cache_ttl_seconds = max(14400, int(os.getenv("MEDIA_CACHE_TTL_SECONDS", "86400")))
         self.media_orphan_grace_seconds = max(86400, int(os.getenv("MEDIA_ORPHAN_GRACE_SECONDS", "86400")))
@@ -162,10 +187,36 @@ class Config:
         self.processing_task_timeout_seconds = int(
             os.getenv("PROCESSING_TASK_TIMEOUT_SECONDS", "14400")
         )
+        # One account can hold at most this many video renders at once. The
+        # worker has a handful of CPU slots, and one render can run for hours,
+        # so the default is 1: a second video from the same account waits
+        # instead of taking another slot. Raise it (for example to 2) to let
+        # an account render two videos at the same time.
+        self.video_job_user_concurrency = max(
+            1, self._get_int_env("VIDEO_JOB_USER_CONCURRENCY", 1)
+        )
+        self.video_job_defer_seconds = min(
+            300, max(5, self._get_int_env("VIDEO_JOB_DEFER_SECONDS", 20))
+        )
+        # How long a worker on another machine waits for an upload to be
+        # copied from the API's disk to object storage before failing the task.
+        self.upload_copy_wait_seconds = max(
+            60, self._get_int_env("UPLOAD_COPY_WAIT_SECONDS", 1800)
+        )
+        # Pickup delay (enqueue until a worker starts the job) that raises a
+        # PostHog exception. Rate-limited so a backed-up queue pages once.
+        self.queue_delay_alert_seconds = max(
+            1, self._get_int_env("QUEUE_DELAY_ALERT_SECONDS", 600)
+        )
+        self.queue_delay_alert_interval_seconds = max(
+            1, self._get_int_env("QUEUE_DELAY_ALERT_INTERVAL_SECONDS", 900)
+        )
 
         self.self_host = self._get_bool_env("SELF_HOST", True)
         self.monetization_enabled = not self.self_host
         self.backend_auth_secret = self._get_optional_env("BACKEND_AUTH_SECRET")
+        # Shared with the MCP server; enables its OAuth endpoints (/internal/mcp-oauth).
+        self.mcp_oauth_secret = self._get_optional_env("MCP_OAUTH_SECRET")
         self.allow_unsigned_backend_auth = self._get_bool_env(
             "ALLOW_UNSIGNED_BACKEND_AUTH", False
         )
@@ -193,6 +244,23 @@ class Config:
         ).rstrip("/")
         self.discord_feedback_webhook_url = self._get_optional_env("DISCORD_FEEDBACK_WEBHOOK_URL")
         self.discord_sales_webhook_url = self._get_optional_env("DISCORD_SALES_WEBHOOK_URL")
+        # Hermes assistant (operator chat) route for every new submission, signed with Hermes' V2
+        # scheme. Server-configured: both set adds a read-only "hermes" webhook (docs/feedback.md).
+        self.hermes_feedback_webhook_url = self._get_optional_env("HERMES_FEEDBACK_WEBHOOK_URL")
+        self.hermes_feedback_webhook_secret = self._get_optional_env("HERMES_FEEDBACK_WEBHOOK_SECRET")
+
+        # Cancellation reviews (docs/cancellation-reviews.md). Stripe signs each account's
+        # endpoint with its own secret: "acct_A:whsec_...,acct_B:whsec_...". The legacy account
+        # id resolves users whose stripe_account_id is empty.
+        self.stripe_cancellation_webhook_secrets = self._get_optional_env("STRIPE_CANCELLATION_WEBHOOK_SECRETS")
+        self.stripe_source_account_id = self._get_optional_env("STRIPE_SOURCE_ACCOUNT_ID")
+        self.cancellation_reviews_enabled = self._get_bool_env("CANCELLATION_REVIEWS_ENABLED", False)
+        self.cancellation_review_settle_seconds = max(
+            60, self._get_int_env("CANCELLATION_REVIEW_SETTLE_SECONDS", 600)
+        )
+        # Signed chat webhook that receives the finished reports (HMAC V2, see delivery.py).
+        self.cancellation_report_webhook_url = self._get_optional_env("CANCELLATION_REPORT_WEBHOOK_URL")
+        self.cancellation_report_webhook_secret = self._get_optional_env("CANCELLATION_REPORT_WEBHOOK_SECRET")
 
         # Social publishing. Each provider needs an OAuth app registered by the
         # operator; users then connect their own accounts through that app.
@@ -204,6 +272,9 @@ class Config:
         ) or self._get_optional_env("GOOGLE_OAUTH_CLIENT_SECRET")
         self.tiktok_client_key = self._get_optional_env("TIKTOK_CLIENT_KEY")
         self.tiktok_client_secret = self._get_optional_env("TIKTOK_CLIENT_SECRET")
+        # Until TikTok audits the app, Direct Post only accepts SELF_ONLY posts
+        # from accounts set to private. Set true only after the audit passes.
+        self.tiktok_app_audited = self._get_bool_env("TIKTOK_APP_AUDITED", False)
         self.instagram_app_id = self._get_optional_env(
             "INSTAGRAM_APP_ID"
         ) or self._get_optional_env("META_APP_ID")
@@ -259,6 +330,34 @@ class Config:
             email.strip().lower()
             for email in os.getenv("SOCIAL_PUBLISHING_ALLOWED_EMAILS", "").split(",")
             if email.strip()
+        )
+        # Who may use workflows (series, topic, recap, trailer) and creator
+        # instructions: "admins" (default; admins plus the allowlist, also
+        # covers deploys where an old worker could take a new task), "all" or
+        # "off". Self-hosters set "all".
+        self.workflows_access = (os.getenv("WORKFLOWS_ACCESS") or "admins").strip().lower()
+        if self.workflows_access not in {"all", "admins", "off"}:
+            self.workflows_access = "admins"
+        self.workflows_allowed_emails = frozenset(
+            email.strip().lower()
+            for email in os.getenv("WORKFLOWS_ALLOWED_EMAILS", "").split(",")
+            if email.strip()
+        )
+        # With access "admins", these workflows are open to every user too, so
+        # they can launch one at a time. Ignored by "off" and "all".
+        self.workflows_public = frozenset(
+            name.strip().lower()
+            for name in os.getenv("WORKFLOWS_PUBLIC", "").split(",")
+            if name.strip()
+        )
+        self.workflow_topic_max_clips = max(1, self._get_int_env("WORKFLOW_TOPIC_MAX_CLIPS", 15))
+        self.workflow_plan_timeout_seconds = self._get_positive_float_env(
+            "WORKFLOW_PLAN_TIMEOUT_SECONDS", 1800.0, maximum=6 * 60 * 60
+        )
+        # Word budget for sending the whole transcript in one outline call.
+        # None uses the provider default.
+        self.workflow_full_context_max_words = (
+            max(0, self._get_int_env("WORKFLOW_FULL_CONTEXT_MAX_WORDS", 0)) or None
         )
         self.default_processing_mode = os.getenv("DEFAULT_PROCESSING_MODE", "fast")
         self.fast_mode_max_clips = int(os.getenv("FAST_MODE_MAX_CLIPS", "10"))

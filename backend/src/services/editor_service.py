@@ -1,22 +1,37 @@
-"""Background preparation and rendering for the clip studio."""
+"""Background preparation and rendering for the clip studio.
 
+A job may run on any worker. It reads its session and request from the
+database, fetches media from object storage into this machine's scratch
+directory, and publishes what it renders before reporting it.
+"""
+
+import asyncio
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 import functools
 import json
 import logging
 import re
 import subprocess
+import threading
 import uuid
 from typing import get_args
 
+from ..media.render_ranges import burned_hook_title
 from ..editor_document import (
     CaptionStyle,
     EditDocument,
     atomic_json,
     editor_dir,
-    editor_lock,
     render_document,
 )
+from ..editor_state import (
+    PREPARE_HEARTBEAT_SECONDS,
+    editor_key,
+    ensure_session,
+    get_store,
+)
+from ..stream_transfer import run_stream_download
 from ..utils.async_helpers import run_in_thread
 from ..media_storage import MediaStorage, STORAGE_ERRORS, media_work
 from ..stream_source import download_stream_sections
@@ -48,15 +63,30 @@ async def cap_export_for_plan(task_id: str, path: Path) -> None:
         )
 
 
-def read_state(directory: Path):
-    path = directory / "asset.json"
-    if not path.exists():
-        return {"status": "unprepared"}
-    state = json.loads(path.read_text())
-    if state.get("status") == "ready":
-        state["draft"] = json.loads((directory / "draft.json").read_text())
-        state["original"] = json.loads((directory / "original.json").read_text())
-    return state
+PREPARE_FAILED = "Could not prepare the source video. Check that the source is available, then retry."
+
+
+class EditorPrepareError(Exception):
+    """A preparation failure whose message is safe to show in the studio."""
+
+
+def youtube_download_failure(errors: list[str]) -> str:
+    """Explain why the YouTube source could not be fetched again.
+
+    The editor only downloads when no cached copy covers the clip, so the
+    message says that too. Provider details stay in the worker log.
+    """
+    text = " ".join(errors).lower()
+    lead = "No saved copy of this YouTube video is left on the server, and downloading it again failed"
+    if "confirm your age" in text or "age-restricted" in text:
+        return f"{lead}: YouTube requires sign-in because the video is age-restricted."
+    if "not a bot" in text:
+        return f"{lead}: YouTube asked this server to sign in to confirm it is not a bot. Retry later."
+    if "private video" in text or "video unavailable" in text or "has been removed" in text:
+        return f"{lead}: YouTube reports the video is private or no longer available."
+    if "http error 429" in text or "too many requests" in text:
+        return f"{lead}: YouTube is rate limiting this server. Retry later."
+    return f"{lead}. Retry later."
 
 
 def make_assets(directory: Path):
@@ -164,7 +194,7 @@ def initial_caption_style(
     accent = template.get("highlight_color") or "#FACC15"
     position_y = caption_settings.get("position_y") or template.get("position_y") or 0.78
     # Generation centres the text at this pixel row; the editor stores it as a fraction.
-    center_px = get_safe_vertical_position(height, int(font_px * 1.5), float(position_y))
+    center_px = round(height * float(position_y)) if caption_settings.get("position_is_center") else get_safe_vertical_position(height, int(font_px * 1.5), float(position_y))
     return {
         "enabled": enabled,
         "font": font,
@@ -200,7 +230,13 @@ def generated_emphasis(words: list[dict], task: dict) -> set[int]:
 
 
 # Layouts that are a composed frame, not a crop the editor can rebuild.
-PRESERVED_LAYOUT_KINDS = frozenset({"split", "stack", "reaction", "overlap"})
+PRESERVED_LAYOUT_KINDS = frozenset({"split", "stack", "reaction", "overlap", "interview"})
+# Plans kept beside the uncropped source as layout.mp4 ("Auto layout"), so the
+# studio opens on the generated framing and manual crops still start from the
+# full frame: content fits, the compositor, and the tracked face/speaker crops.
+CONTENT_LAYOUT_KINDS = frozenset({"fit", "compositor", "crop", "speaker", "stage", "generated"})
+# A stored plan is replayed only on the media it was planned for.
+STORED_LAYOUT_DURATION_TOLERANCE = 0.25
 
 
 def editor_preserved_layout(
@@ -208,6 +244,7 @@ def editor_preserved_layout(
     output_format: str,
     speaker_turns: list | None = None,
     speaker_words: list | None = None,
+    include_content: bool = False,
 ) -> dict | None:
     """Split-screen or stacked plan to bake into the editor source.
 
@@ -241,16 +278,18 @@ def editor_preserved_layout(
             "Could not read an editor reframing plan", exc_info=True
         )
         return None
-    if described["kind"] not in PRESERVED_LAYOUT_KINDS:
+    allowed = PRESERVED_LAYOUT_KINDS | (CONTENT_LAYOUT_KINDS if include_content else set())
+    if described["kind"] not in allowed:
         return None
     return {
         "kind": described["kind"],
+        "landscape_recommended": described["kind"] in {"fit", "compositor"},
         "output_format": "vertical",
         "vertical_plan": (described["video_filter"], described["mode"]),
     }
 
 
-def apply_editor_layout(source: Path, layout: dict) -> bool:
+def apply_editor_layout(source: Path, layout: dict, destination: Path | None = None) -> bool:
     """Replace ``source`` with the composed layout. False leaves it untouched."""
     from ..media.reframing import render_reframed_clip_ffmpeg
 
@@ -265,7 +304,7 @@ def apply_editor_layout(source: Path, layout: dict) -> bool:
         )
         if not ok or not dest.is_file() or dest.stat().st_size == 0:
             return False
-        dest.replace(source)
+        dest.replace(destination or source)
         return True
     except Exception:
         logging.getLogger(__name__).warning(
@@ -276,35 +315,148 @@ def apply_editor_layout(source: Path, layout: dict) -> bool:
         dest.unlink(missing_ok=True)
 
 
+def stored_editor_layout(clean: Path, stored: dict | None) -> dict | None:
+    """The plan the clip was generated with, when it fits this editor source."""
+    from ..media.reframing import ffprobe_video_size
+    from ..media.ffmpeg import ffprobe_duration
+
+    if not stored:
+        return None
+    try:
+        width, height = ffprobe_video_size(clean)
+        duration = ffprobe_duration(clean)
+    except Exception:
+        logging.getLogger(__name__).warning("Could not probe the editor source", exc_info=True)
+        return None
+    if (width, height) != (stored["width"], stored["height"]):
+        return None
+    if abs(duration - stored["duration"]) > STORED_LAYOUT_DURATION_TOLERANCE:
+        return None
+    return {
+        "kind": stored["kind"],
+        "landscape_recommended": stored["kind"] in {"fit", "compositor"},
+        "output_format": "vertical",
+        "vertical_plan": (stored["video_filter"], stored["mode"]),
+    }
+
+
 def bake_editor_layout(
     clean: Path,
     output_format: str,
     source: Path,
     ranges: list,
+    preserve_content: bool = False,
+    stored: dict | None = None,
 ) -> bool:
-    """Compose a split or stacked layout into ``clean`` when the clip has one."""
+    """Compose the clip's generated layout for the editor.
+
+    ``stored`` is the vertical plan saved when the clip was rendered
+    (``load_clip_vertical_layout``). Replaying it shows exactly the framing
+    of the generated clip, face tracking included. Without one (older clips,
+    or a plan made on different media) the layout is detected again here.
+    """
     from ..config import get_config
     from ..media.speaker_framing import build_clip_speaker_turns
 
-    turns: list = []
-    words: list = []
-    # Clip generation only supplies diarized speakers when SPEAKER_FRAMING is
-    # on. Loading them here unconditionally can bake an overlap layout the
-    # generated clip never had, just by opening the editor.
-    if output_format == "vertical" and get_config().speaker_framing:
-        try:
-            turns, words = build_clip_speaker_turns(source, ranges)
-        except Exception:
-            logging.getLogger(__name__).warning(
-                "Speaker turns unavailable for the editor layout", exc_info=True
-            )
-    layout = editor_preserved_layout(clean, output_format, turns, words)
+    if output_format == "vertical_fit":
+        # Blurred full-frame fit, the same filter generation used.
+        layout = {"kind": "fit", "landscape_recommended": False, "output_format": "vertical_fit"}
+    else:
+        layout = stored_editor_layout(clean, stored) if output_format == "vertical" else None
+    if layout is None and output_format != "vertical_fit":
+        turns: list = []
+        words: list = []
+        # Clip generation only supplies diarized speakers when SPEAKER_FRAMING is
+        # on. Loading them here unconditionally can bake an overlap layout the
+        # generated clip never had, just by opening the editor.
+        if output_format == "vertical" and get_config().speaker_framing:
+            try:
+                turns, words = build_clip_speaker_turns(source, ranges)
+            except Exception:
+                logging.getLogger(__name__).warning(
+                    "Speaker turns unavailable for the editor layout", exc_info=True
+                )
+        layout = editor_preserved_layout(clean, output_format, turns, words, include_content=preserve_content)
     if not layout:
+        return False
+    if preserve_content and layout["kind"] not in PRESERVED_LAYOUT_KINDS:
+        destination = clean.with_name("layout.mp4")
+        if apply_editor_layout(clean, layout, destination):
+            atomic_json(clean.with_name("layout.json"), {"landscapeRecommended": bool(layout.get("landscape_recommended"))})
+            return True
         return False
     return apply_editor_layout(clean, layout)
 
 
-def upgrade_document(document: dict, clip: dict, task: dict) -> dict:
+def editor_broll_from_placements(placements: list, duration: float) -> list[dict]:
+    """Editor B-roll clips for a generated clip's stored placements, without overlaps."""
+    from ..broll import placement_to_editor_clip
+
+    clips = []
+    for index, placement in enumerate(placements or []):
+        clip = placement_to_editor_clip(placement, index, duration)
+        if clip and (not clips or clip["start"] >= clips[-1]["end"] - 0.01):
+            clips.append(clip)
+    return clips
+
+
+def rebased_broll(document: EditDocument, cursor: float = 0) -> list[dict]:
+    """Flatten cuts into editable footage pieces while retaining their dissolve boundaries."""
+    from ..editor_document import mapped_broll
+
+    return [
+        {
+            "id": uuid.uuid4().hex,
+            "start": round(cursor + piece["start"], 4),
+            "end": round(cursor + piece["start"] + piece["duration"], 4),
+            "offset": round(piece["offset"], 4),
+            "query": piece["query"],
+            "footage": piece["footage"].model_dump(),
+            "fadeIn": piece["fade_in"],
+            "fadeOut": piece["fade_out"],
+            "fadeDuration": piece["fade_duration"],
+        }
+        for piece in mapped_broll(document)
+    ]
+
+
+def rebased_caption_transforms(document: EditDocument, words: list[dict]) -> dict:
+    """Carry caption placements to the fresh word IDs in a combined source."""
+    from ..editor_document import caption_key, mapped_words
+    mapped = mapped_words(document)
+    result = {}
+    for index in range(0, len(mapped), document.captions.wordsPerLine):
+        placement = document.captionTransforms.get(caption_key(document, mapped[index:index + document.captions.wordsPerLine]))
+        if placement is not None:
+            key = json.dumps(["combined", words[index]["id"]], separators=(",", ":"), ensure_ascii=False)
+            result[key] = placement.model_dump()
+    return result
+
+
+async def document_footage(document: EditDocument) -> dict:
+    """Local files for a draft's B-roll footage, keyed by footage; missing ones are skipped."""
+    from ..broll import ensure_footage_file
+
+    files = {}
+    for clip in sorted(document.broll, key=lambda b: b.start):
+        key = clip.footage.key
+        if key in files:
+            continue
+        path = await ensure_footage_file(clip.footage.model_dump())
+        if path is None:
+            logging.getLogger(__name__).warning("B-roll footage %s unavailable for export", key)
+            continue
+        files[key] = path
+    return files
+
+
+def upgrade_document(
+    document: dict,
+    clip: dict,
+    task: dict,
+    broll_placements: list | None = None,
+    duration: float | None = None,
+) -> dict:
     """Fill fields that drafts saved by older editor versions don't have.
 
     Missing keys would otherwise validate to defaults that drop the generated
@@ -322,7 +474,14 @@ def upgrade_document(document: dict, clip: dict, task: dict) -> dict:
     return {
         **document,
         "captions": captions,
-        "hookTitle": document.get("hookTitle", (clip.get("hook_title") or "")[:200]),
+        "hookTitle": document.get("hookTitle", (burned_hook_title(clip) or "")[:200]),
+        # Drafts saved before the editor had B-roll pick up the generated clip's.
+        "broll": document.get(
+            "broll",
+            editor_broll_from_placements(broll_placements or [], duration or 0)
+            if duration
+            else [],
+        ),
     }
 
 
@@ -350,6 +509,230 @@ def caption_looks() -> dict:
     return looks
 
 
+@asynccontextmanager
+async def _prepare_heartbeat(key: str):
+    """Keep a running preparation distinguishable from one whose worker died."""
+
+    async def beat():
+        while True:
+            await asyncio.sleep(PREPARE_HEARTBEAT_SECONDS)
+            try:
+                await get_store().touch_prepare(key)
+            except Exception:
+                logging.getLogger(__name__).warning("Editor preparation heartbeat failed", exc_info=True)
+
+    task = asyncio.create_task(beat())
+    try:
+        yield
+    finally:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+
+
+class RenderJob:
+    """Progress and cancellation between a render thread and its job row."""
+
+    def __init__(self, job: dict):
+        self.job_id = job["id"]
+        self.claim = job["claim"]
+        self.stop = threading.Event()
+        self.progress = 0
+
+    def report(self, percent: int) -> None:
+        self.progress = percent
+
+    async def pump(self) -> None:
+        store = get_store()
+        while not self.stop.is_set():
+            await asyncio.sleep(1)
+            try:
+                # False: the user cancelled, or the job is no longer ours.
+                if not await store.beat_job(self.job_id, self.claim, self.progress):
+                    self.stop.set()
+            except Exception:
+                logging.getLogger(__name__).warning("Editor job heartbeat failed", exc_info=True)
+
+
+@asynccontextmanager
+async def tracked_render(claimed: dict):
+    job = RenderJob(claimed)
+    task = asyncio.create_task(job.pump())
+    try:
+        yield job
+    finally:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+
+
+async def claim_job(task_id: str, clip_id: str, filename: str, job_id: str) -> dict | None:
+    """Take a queued job for this worker, or None when there is nothing to do."""
+    from ..config import get_config
+
+    store = get_store()
+    job = await store.start_job(job_id)
+    if job is None and not await store.job_exists(job_id):
+        # Queued by a release that kept jobs as files next to the draft.
+        key = editor_key(task_id, clip_id, filename)
+        directory = editor_dir(get_config().temp_dir, task_id, clip_id, filename)
+        await ensure_session(key, directory, task_id=task_id, clip_id=clip_id, filename=filename, s3_backed=True)
+        job = await store.start_job(job_id)
+    return job
+
+
+async def release_job(job: dict) -> None:
+    """Hand an interrupted job back to the queue's own retry."""
+    try:
+        await asyncio.shield(get_store().requeue_job(job["id"], job["claim"]))
+    except BaseException:
+        logging.getLogger(__name__).warning("Could not release editor job %s", job["id"], exc_info=True)
+
+
+SOURCE_INCOMPLETE = (
+    "The source video could not be fetched in full for this clip, so it was not opened "
+    "with missing footage. Retry in a minute."
+)
+
+
+async def _download_editor_source(service, task_id: str, task: dict, ranges: list, download_quality) -> Path:
+    """Fetch the source for this clip into a directory owned by this job."""
+    source_url, source_type = task.get("source_url"), task.get("source_type")
+    if source_type == "youtube":
+        from ..youtube_proxy import DownloadBudgetExceeded, YouTubeGeoRestrictedError
+
+        # Reuses the YouTube source cache when it still covers the clip.
+        download_errors: list[str] = []
+        try:
+            downloaded = await service.video_service.download_video(
+                source_url,
+                task_id=task_id,
+                ranges=ranges,
+                quality=download_quality,
+                errors=download_errors,
+            )
+        except DownloadBudgetExceeded as exc:
+            raise EditorPrepareError(
+                "The source video is larger than the download limit, so it cannot be prepared for editing."
+            ) from exc
+        except YouTubeGeoRestrictedError as exc:
+            raise EditorPrepareError(str(exc)) from exc
+        if not downloaded:
+            logging.getLogger(__name__).warning(
+                "Editor source download failed for task %s: %s",
+                task_id,
+                "; ".join(download_errors) or "no reason reported",
+            )
+            raise EditorPrepareError(youtube_download_failure(download_errors))
+        return Path(downloaded)
+    return await run_stream_download(
+        download_stream_sections, source_url,
+        [{"start_time": start, "end_time": end} for start, end in ranges],
+        task.get("source_duration_seconds"), task_id,
+    )
+
+
+async def _editor_source(service, storage, task_id: str, task: dict, cached: Path | None, ranges: list, download_quality):
+    """The source file for a clip, its local ranges, and the copy this job must remove.
+
+    Returns ``(source, downloaded, local_ranges)``. A cached file is used only
+    when it holds every range in full. Another job's assembled YouTube
+    timeline is hard-linked first, so that job cannot replace or delete it
+    mid-read. A file that falls short is replaced by a fresh download, and a
+    download that still falls short fails the preparation: the studio never
+    opens a clip with part of its footage missing.
+    """
+    from ..youtube_source import (
+        SourceCoverageError,
+        is_youtube_work_path,
+        local_ranges_for,
+        private_work_copy,
+    )
+    from ..youtube_utils import get_youtube_video_id
+
+    source_url, source_type = task.get("source_url"), task.get("source_type")
+    remote = source_type in {"youtube", "twitch", "kick"}
+    log = logging.getLogger(__name__)
+
+    async def checked(path: Path) -> tuple[Path, list]:
+        prepared = await service.video_service.prepare_source(path)
+        return prepared, await run_in_thread(local_ranges_for, prepared, ranges, strict=True)
+
+    owned = None
+    if cached is not None and cached.exists():
+        candidate = cached
+        if is_youtube_work_path(cached):
+            # Another job's file: read it only through a private hard link.
+            video_id = get_youtube_video_id(source_url or "")
+            candidate = await run_in_thread(private_work_copy, cached, video_id, task_id) if video_id else None
+            owned = candidate
+        if candidate is not None:
+            try:
+                prepared, local = await checked(candidate)
+                return prepared, owned, local
+            except SourceCoverageError as exc:
+                log.warning("Cached source for task %s does not cover the clip: %s", task_id, exc)
+                if owned is not None:
+                    service._cleanup_source_video(owned, source_type, source_url)
+                    owned = None
+    if remote:
+        downloaded = await _download_editor_source(service, task_id, task, ranges, download_quality)
+        try:
+            prepared, local = await checked(downloaded)
+        except SourceCoverageError as exc:
+            log.warning("Downloaded source for task %s does not cover the clip: %s", task_id, exc)
+            service._cleanup_source_video(downloaded, source_type, source_url)
+            raise EditorPrepareError(SOURCE_INCOMPLETE) from exc
+        return prepared, downloaded, local
+
+    from .video_service import resolve_upload_for_edit
+    from ..media.upload_ingest import upload_copy_pending
+
+    source = await resolve_upload_for_edit(service.video_service, source_url)
+    if not source or not source.exists():
+        if await upload_copy_pending(source_url or ""):
+            # The file is on the API's disk and not in object storage yet.
+            raise EditorPrepareError("This upload is still being saved. Try again in a minute.")
+        raise EditorPrepareError(
+            "The original source is unavailable. Restore the source file to edit this clip."
+        )
+    try:
+        prepared, local = await checked(source)
+    except SourceCoverageError as exc:
+        raise EditorPrepareError(
+            "The original upload is shorter than this clip, so it cannot be opened for editing."
+        ) from exc
+    return prepared, None, local
+
+
+def expected_prepared_duration(ranges: list, offsets: list | None) -> float:
+    """How long the editor source must play: the generated clip's own timeline."""
+    if not ranges:
+        return 0.0
+    if offsets and len(offsets) == len(ranges):
+        return float(offsets[-1]) + float(ranges[-1][1]) - float(ranges[-1][0])
+    return sum(float(end) - float(start) for start, end in ranges)
+
+
+def prepared_too_short(actual: float, expected: float) -> bool:
+    """A prepared source shorter than its ranges lost footage on the way."""
+    return expected > 0 and actual < expected - max(0.5, 0.03 * expected)
+
+
+EDITOR_MEDIA_NAMES = ("clean.mp4", "layout.mp4", "layout.json", "thumbnails.jpg", ".media-version")
+
+
+def write_media_version(directory: Path, version: str) -> None:
+    """Record which preparation the media in this scratch directory came from."""
+    (directory / ".media-version").write_text(version, encoding="utf-8")
+
+
+async def restore_session_media(storage, directory: Path, *, has_layout: bool = False, version: str | None = None) -> None:
+    await run_in_thread(storage.restore_editor_media, directory, has_layout=has_layout, version=version)
+    if not (directory / "clean.mp4").exists():
+        raise FileNotFoundError("The editor's source video is no longer stored")
+
+
 @media_work
 async def prepare_editor(ctx, task_id: str, clip_id: str, filename: str):
     from ..database import AsyncSessionLocal
@@ -360,18 +743,24 @@ async def prepare_editor(ctx, task_id: str, clip_id: str, filename: str):
         load_cached_transcript_data,
         get_words_for_keep_ranges,
     )
-    from ..clip_editor import _caption_words_with_timings
-    from ..clip_source_map import load_clip_caption_settings
-    from ..youtube_source import local_ranges_for
-
+    from ..clip_editor import _caption_words_with_timings, caption_tokens
+    from ..clip_source_map import load_clip_caption_settings, load_clip_output_offsets, clip_source_map_path
+    key = editor_key(task_id, clip_id, filename)
     directory = editor_dir(get_config().temp_dir, task_id, clip_id, filename)
+    store = get_store()
     storage = MediaStorage()
     downloaded_source = None
     source_url = None
+    source_type = None
     source = None
+    service = None
     try:
-        await run_in_thread(storage.restore_editor, directory)
-        async with AsyncSessionLocal() as db:
+        current = await store.load(key)
+        if current and current["asset"].get("status") == "ready":
+            # A retried or duplicate job. The session is already usable.
+            return
+        await store.begin_prepare(key, task_id, clip_id, filename)
+        async with _prepare_heartbeat(key), AsyncSessionLocal() as db:
             service = TaskService(db)
             clip = await service.clip_repo.get_clip_by_id(db, clip_id)
             task = await service.task_repo.get_task_by_id(db, task_id)
@@ -381,7 +770,7 @@ async def prepare_editor(ctx, task_id: str, clip_id: str, filename: str):
                 or clip["task_id"] != task_id
                 or clip["filename"] != filename
             ):
-                raise ValueError("The original clip changed. Reopen the editor.")
+                raise EditorPrepareError("The original clip changed. Reopen the editor.")
             ranges = await run_in_thread(service._get_clip_source_ranges, clip)
             source_url, source_type = task.get("source_url"), task.get("source_type")
             mode = task.get("processing_mode") or service.config.default_processing_mode
@@ -390,49 +779,43 @@ async def prepare_editor(ctx, task_id: str, clip_id: str, filename: str):
             cache = await service.cache_repo.get_cache(
                 db, service._build_cache_key(source_url, source_type, mode, download_quality)
             )
-            source = (
+            cached_source = (
                 await run_in_thread(storage.local_path, cache["video_path"]) if cache and cache.get("video_path") else None
             )
             source_settings = await service._load_task_source_settings(task_id)
             caption_path = await run_in_thread(storage.local_path, clip["file_path"], metadata_only=True)
             caption_settings = load_clip_caption_settings(caption_path) or {}
+            from ..clip_source_map import load_clip_broll
+
+            broll_placements = load_clip_broll(caption_path)
             await db.close()
-            if not source or not source.exists():
-                if source_type == "youtube":
-                    downloaded = await service.video_service.download_video(
-                        source_url, task_id=task_id, ranges=ranges, quality=download_quality
-                    )
-                    source = Path(downloaded) if downloaded else None
-                    downloaded_source = source
-                elif source_type in {"twitch", "kick"}:
-                    source = await run_in_thread(
-                        download_stream_sections, source_url,
-                        [{"start_time": start, "end_time": end} for start, end in ranges],
-                        task.get("source_duration_seconds"), task_id,
-                    )
-                    downloaded_source = source
-                else:
-                    source = await run_in_thread(service.video_service.resolve_local_video_path, source_url)
-            if not source or not source.exists():
-                raise ValueError(
-                    "The original source is unavailable. Restore the source file to edit this clip."
-                )
-            source = await service.video_service.prepare_source(source)
-            local_ranges = await run_in_thread(local_ranges_for, source, ranges)
-            directory.mkdir(parents=True, exist_ok=True)
-            clean = directory / "clean.mp4"
-            rendered = await run_in_thread(
-                create_optimized_clip,
-                source,
-                local_ranges[0][0],
-                local_ranges[-1][1],
-                clean,
-                add_subtitles=False,
-                output_format="original",
-                keep_ranges=local_ranges,
-                hook_title=None,
-                extend_to_sentence=False,
+            source, downloaded_source, local_ranges = await _editor_source(
+                service, storage, task_id, task, cached_source, ranges, download_quality
             )
+            directory.mkdir(parents=True, exist_ok=True)
+            # A rebuilt session must not pick up this machine's earlier media.
+            for name in EDITOR_MEDIA_NAMES:
+                (directory / name).unlink(missing_ok=True)
+            clean = directory / "clean.mp4"
+            metadata_path = MediaStorage().local_path(clip["file_path"], metadata_only=True)
+            source_offsets = load_clip_output_offsets(metadata_path, ranges)
+            has_offsets = clip_source_map_path(metadata_path).exists() and "output_offsets" in json.loads(clip_source_map_path(metadata_path).read_text())
+            if has_offsets and len(local_ranges) > 1:
+                from ..media.ffmpeg import render_source_ranges_ffmpeg
+                rendered = await run_in_thread(render_source_ranges_ffmpeg, source, local_ranges, clean, source_offsets)
+            else:
+                rendered = await run_in_thread(
+                    create_optimized_clip,
+                    source,
+                    local_ranges[0][0],
+                    local_ranges[-1][1],
+                    clean,
+                    add_subtitles=False,
+                    output_format="original",
+                    keep_ranges=local_ranges,
+                    hook_title=None,
+                    extend_to_sentence=False,
+                )
             if not rendered:
                 raise ValueError("Could not prepare the original video")
             from ..media.common import VALID_OUTPUT_FORMATS
@@ -444,15 +827,29 @@ async def prepare_editor(ctx, task_id: str, clip_id: str, filename: str):
             # vertical or original crop. Bake that frame into the editor
             # source so preview and export show it. Other clips keep this
             # uncropped trim and the crop chosen below.
-            if output_format in {"vertical", "vertical_split"}:
+            if output_format in {"vertical", "vertical_split", "vertical_fit"}:
+                from ..clip_source_map import load_clip_vertical_layout
+
                 await run_in_thread(
-                    bake_editor_layout, clean, output_format, source, local_ranges
+                    bake_editor_layout, clean, output_format, source, local_ranges, True,
+                    load_clip_vertical_layout(metadata_path),
                 )
             metadata = await run_in_thread(make_assets, directory)
+            expected = expected_prepared_duration(ranges, source_offsets)
+            if prepared_too_short(metadata["duration"], expected):
+                logging.getLogger(__name__).error(
+                    "Editor source for clip %s is %.2fs, expected %.2fs", clip_id, metadata["duration"], expected
+                )
+                raise EditorPrepareError(SOURCE_INCOMPLETE)
+            metadata["mediaVersion"] = uuid.uuid4().hex
+            metadata["expectedDuration"] = round(expected, 3)
+            if (directory / "layout.mp4").exists():
+                metadata["hasLayout"] = True
+                metadata.update(json.loads((directory / "layout.json").read_text()))
             transcript = load_cached_transcript_data(source)
-            timed = get_words_for_keep_ranges(transcript, local_ranges) if transcript else []
+            timed = get_words_for_keep_ranges(transcript, local_ranges, source_offsets) if transcript else []
             words = _caption_words_with_timings(
-                (clip.get("text") or "").split(), timed, metadata["duration"]
+                caption_tokens(clip.get("text") or "", timed), timed, metadata["duration"]
             )
             duration = metadata["duration"]
             emphasis = generated_emphasis(words, task)
@@ -467,7 +864,7 @@ async def prepare_editor(ctx, task_id: str, clip_id: str, filename: str):
                 EditDocument.model_validate(
                     {
                         "segments": [{"id": "original", "start": 0, "end": duration}],
-                        "framing": {"aspect": "original" if original_format else "vertical"},
+                        "framing": {"aspect": "original" if original_format else "vertical", "fit": "auto" if metadata.get("hasLayout") else "cover"},
                         "captions": initial_caption_style(
                             task,
                             caption_settings,
@@ -475,7 +872,8 @@ async def prepare_editor(ctx, task_id: str, clip_id: str, filename: str):
                             clip_width,
                             clip_height,
                         ),
-                        "hookTitle": (clip.get("hook_title") or "")[:200],
+                        "hookTitle": (burned_hook_title(clip) or "")[:200],
+                        "broll": editor_broll_from_placements(broll_placements, duration),
                         "words": [
                             {
                                 "id": f"word-{i}",
@@ -492,76 +890,97 @@ async def prepare_editor(ctx, task_id: str, clip_id: str, filename: str):
                 .validate_duration(duration)
                 .model_dump()
             )
-            with editor_lock(directory):
-                if not (directory / "draft.json").exists():
-                    atomic_json(
-                        directory / "draft.json", {"revision": 0, "document": initial}
-                    )
-                    atomic_json(directory / "original.json", initial)
-                atomic_json(directory / "asset.json", metadata)
-    except Exception:
-        import logging
-
+            # Ready means every worker can fetch this media, so publish first.
+            await run_in_thread(storage.publish_editor_media, directory)
+            await run_in_thread(write_media_version, directory, metadata["mediaVersion"])
+            await store.finish_prepare(key, task_id, clip_id, filename, metadata, initial)
+    except Exception as exc:
         logging.getLogger(__name__).exception("Editor preparation failed")
-        atomic_json(
-            directory / "asset.json",
-            {
-                "status": "failed",
-                "error": "Could not prepare the source video. Check that the source is available, then retry.",
-            },
+        await store.fail_prepare(
+            key,
+            task_id,
+            clip_id,
+            filename,
+            str(exc) if isinstance(exc, EditorPrepareError) else PREPARE_FAILED,
         )
     finally:
-        if downloaded_source is not None:
+        if downloaded_source is not None and service is not None:
             service._cleanup_source_video(downloaded_source, source_type, source_url)
         elif source is not None:
-            await run_in_thread(storage.save_source_metadata, source)
-        await run_in_thread(storage.save_editor, directory)
+            try:
+                await run_in_thread(storage.save_source_metadata, source)
+            except STORAGE_ERRORS:
+                logging.getLogger(__name__).warning("Source timings retained for upload retry")
 
 
 @media_work
 async def export_editor(ctx, task_id: str, clip_id: str, filename: str, job_id: str):
     from ..config import get_config
     from ..database import AsyncSessionLocal
+    from ..repositories.media_repository import queue_delete
     from .task_service import TaskService
 
+    job = await claim_job(task_id, clip_id, filename, job_id)
+    if job is None:
+        return
+    key = editor_key(task_id, clip_id, filename)
     directory = editor_dir(get_config().temp_dir, task_id, clip_id, filename)
+    store = get_store()
+    storage = MediaStorage()
+    output = directory / f"export-{job_id}.mp4"
+    closed = False
     try:
-        await run_in_thread(MediaStorage().restore_editor, directory, media=True)
+        session = await store.load(key)
+        if not session or session["asset"].get("status") != "ready":
+            raise ValueError("Editor session is not ready")
         async with AsyncSessionLocal() as db:
             service = TaskService(db)
             clip = await service.clip_repo.get_clip_by_id(db, clip_id)
             if not clip or clip["task_id"] != task_id:
                 raise ValueError("Clip no longer exists")
-        payload = json.loads((directory / f"request-{job_id}.json").read_text())
-        if (directory / f"cancel-{job_id}").exists():
-            raise InterruptedError()
+        payload = job["request"]
         document = EditDocument.model_validate(payload["document"])
-        await run_in_thread(
-            render_document, directory, job_id, document, payload["preset"]
-        )
-        await cap_export_for_plan(task_id, directory / f"export-{job_id}.mp4")
-        await run_in_thread(MediaStorage().persist_editor_export, directory, job_id)
-        atomic_json(
-            directory / f"job-{job_id}.json", {"status": "completed", "progress": 100}
-        )
+        async with tracked_render(job) as render:
+            await restore_session_media(
+                storage, directory,
+                has_layout=bool(session["asset"].get("hasLayout")),
+                version=session["asset"].get("mediaVersion"),
+            )
+            broll_files = await document_footage(document)
+            await run_in_thread(
+                render_document,
+                directory,
+                job_id,
+                document,
+                payload["preset"],
+                broll_files,
+                should_cancel=render.stop.is_set,
+                on_progress=render.report,
+            )
+            await cap_export_for_plan(task_id, output)
+            await run_in_thread(storage.persist_editor_export, directory, job_id)
+        finished = await store.finish_job(job_id, job["claim"], "completed")
+        closed = True
+        if not finished and storage.enabled:
+            # Cancelled or timed out while the file uploaded. Nothing links to it.
+            async with AsyncSessionLocal() as db:
+                await queue_delete(db, storage.editor_reference(directory, output.name))
+                await db.commit()
     except InterruptedError:
-        atomic_json(
-            directory / f"job-{job_id}.json", {"status": "cancelled", "progress": 0}
-        )
+        closed = True
+        await store.finish_job(job_id, job["claim"], "cancelled")
     except Exception:
-        import logging
-
+        closed = True
         logging.getLogger(__name__).exception("Editor export failed")
-        atomic_json(
-            directory / f"job-{job_id}.json",
-            {
-                "status": "failed",
-                "error": "Export failed. Your draft is safe; retry the export.",
-                "progress": 0,
-            },
+        await store.finish_job(
+            job_id, job["claim"], "failed", error="Export failed. Your draft is safe; retry the export."
         )
     finally:
-        await run_in_thread(MediaStorage().save_editor, directory)
+        if not closed:
+            await release_job(job)
+        if storage.enabled:
+            # The download comes from object storage; this copy was scratch.
+            output.unlink(missing_ok=True)
 
 
 @media_work
@@ -572,21 +991,41 @@ async def combine_editor(ctx, task_id: str, clip_id: str, filename: str, job_id:
     from ..config import get_config
     from ..database import AsyncSessionLocal
     from ..repositories.edit_transaction import task_edit_transaction
-    from ..clip_source_map import save_clip_source_ranges, slice_source_ranges
-    from ..editor_document import mapped_words, run_render
+    from ..broll import editor_piece_to_placement
+    from ..clip_source_map import save_clip_broll, save_clip_source_ranges, slice_source_timeline
+    from ..editor_document import mapped_broll, mapped_words, run_render
     from .task_service import TaskService
 
+    job = await claim_job(task_id, clip_id, filename, job_id)
+    if job is None:
+        return
     directory = editor_dir(get_config().temp_dir, task_id, clip_id, filename)
+    store = get_store()
     storage = MediaStorage()
     committed = False
+    closed = False
     destination = None
+    destination_key = None
     clip_path = None
     reference = None
     try:
-        await run_in_thread(MediaStorage().restore_editor, directory)
-        payload = json.loads((directory / f"request-{job_id}.json").read_text())
-        entries = payload["inputs"]
+        directory.mkdir(parents=True, exist_ok=True)
+        entries = job["request"]["inputs"]
+        # On a machine with a cold cache, fetching many clips can outlast the
+        # heartbeat window. Report while it happens so the job is not taken
+        # for a dead worker's.
+        async with tracked_render(job) as fetching:
+            for entry in entries:
+                await restore_session_media(
+                    storage, editor_dir(get_config().temp_dir, task_id, entry["id"], entry["filename"]),
+                    version=(entry.get("state") or {}).get("mediaVersion"),
+                )
+            if fetching.stop.is_set():
+                raise InterruptedError()
         commands, filters, joins, all_words, ranges = ["ffmpeg", "-y"], [], [], [], []
+        all_broll = []
+        combined_offsets = []
+        all_caption_transforms = {}
         cursor = 0.0
         width, height = entries[0]["state"]["width"], entries[0]["state"]["height"]
         scale = min(1, 1920 / max(width, height))
@@ -595,10 +1034,11 @@ async def combine_editor(ctx, task_id: str, clip_id: str, filename: str, job_id:
             source_dir = editor_dir(
                 get_config().temp_dir, task_id, entry["id"], entry["filename"]
             )
-            await run_in_thread(MediaStorage().restore_editor, source_dir, media=True)
             commands += ["-i", str(source_dir / "clean.mp4")]
             document = EditDocument.model_validate(entry["document"])
-            all_words += [
+            # Each draft's B-roll stays editable in the combined clip.
+            all_broll += rebased_broll(document, cursor)
+            entry_words = [
                 {
                     **w,
                     "id": uuid.uuid4().hex,
@@ -607,6 +1047,8 @@ async def combine_editor(ctx, task_id: str, clip_id: str, filename: str, job_id:
                 }
                 for w in mapped_words(document)
             ]
+            all_caption_transforms.update(rebased_caption_transforms(document, entry_words))
+            all_words += entry_words
             for j, segment in enumerate(document.segments):
                 key = f"{i}_{j}"
                 filters.append(
@@ -621,22 +1063,29 @@ async def combine_editor(ctx, task_id: str, clip_id: str, filename: str, job_id:
                         f"anullsrc=r=48000:cl=stereo,atrim=duration={segment.end - segment.start}[a{key}]"
                     )
                 joins += [f"[v{key}][a{key}]"]
+                sliced, offsets = slice_source_timeline(entry["ranges"], segment.start, segment.end, entry.get("source_offsets", [])) if entry.get("source_offsets") else ([], [])
+                if not offsets:
+                    from ..clip_source_map import slice_source_ranges
+                    sliced = slice_source_ranges(entry["ranges"], segment.start, segment.end)
+                    offset = 0.0
+                    for a, b in sliced:
+                        offsets.append(offset); offset += b - a
+                ranges += sliced
+                combined_offsets += [cursor + offset for offset in offsets]
                 cursor += segment.end - segment.start
-                ranges += slice_source_ranges(
-                    entry["ranges"], segment.start, segment.end
-                )
         filters.append("".join(joins) + f"concat=n={len(joins)}:v=1:a=1[v][a]")
         initial = {
             **entries[0]["document"],
             "segments": [{"id": "combined", "start": 0, "end": cursor}],
             "words": all_words,
+            "broll": all_broll,
+            "captionTransforms": all_caption_transforms,
             # The first clip's headline doesn't describe the combination.
             "hookTitle": "",
         }
         document = EditDocument.model_validate(initial).validate_duration(cursor)
         with tempfile.TemporaryDirectory(prefix="combine_", dir=directory) as temp:
             work = Path(temp)
-            # Cancellation/progress files share the parent job for both render passes.
             commands += [
                 "-filter_complex",
                 ";".join(filters),
@@ -656,86 +1105,115 @@ async def combine_editor(ctx, task_id: str, clip_id: str, filename: str, job_id:
                 "+faststart",
                 str(work / "clean.mp4"),
             ]
-            await run_in_thread(run_render, commands, directory, job_id, cursor)
-            if (directory / f"cancel-{job_id}").exists():
-                raise InterruptedError()
-            # A symlink allows the second rendering pass to observe cancellation.
-            (work / f"cancel-{job_id}").symlink_to(directory / f"cancel-{job_id}")
-            await run_in_thread(render_document, work, job_id, document, "tiktok")
-            await cap_export_for_plan(task_id, work / f"export-{job_id}.mp4")
-            new_filename = f"combined_{uuid.uuid4().hex}.mp4"
-            clip_path = Path(get_config().temp_dir) / "clips" / new_filename
-            clip_path.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(work / f"export-{job_id}.mp4", clip_path)
-            save_clip_source_ranges(clip_path, ranges)
-            metadata = await run_in_thread(make_assets, work)
-            # Finish durable export delivery before committing the new clip.
-            # Cleanup may reclaim clip_path immediately after that commit.
-            shutil.copy2(work / f"export-{job_id}.mp4", directory / f"export-{job_id}.mp4")
-            await run_in_thread(MediaStorage().persist_editor_export, directory, job_id)
-            reference = await run_in_thread(storage.persist_clip, str(clip_path), task_id)
-            new_id = str(uuid.uuid4())
-            destination = editor_dir(get_config().temp_dir, task_id, new_id, new_filename)
-            destination.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(work / "clean.mp4", destination / "clean.mp4")
-            shutil.copy2(work / "thumbnails.jpg", destination / "thumbnails.jpg")
-            atomic_json(destination / "draft.json", {"revision": 0, "document": document.model_dump()})
-            atomic_json(destination / "original.json", document.model_dump())
-            atomic_json(destination / "asset.json", metadata)
-            await run_in_thread(storage.save_editor, destination)
-            async with AsyncSessionLocal() as db:
-                service = TaskService(db)
-                async with task_edit_transaction(db, task_id):
-                    clips = await service.clip_repo.get_clips_by_task(db, task_id)
-                    if not all(
-                        any(
-                            c["id"] == entry["id"]
-                            and c["filename"] == entry["filename"]
-                            for c in clips
+            async with tracked_render(job) as render:
+                # Two passes share one job: joining the cuts, then drawing the draft.
+                await run_in_thread(
+                    run_render,
+                    commands,
+                    directory,
+                    job_id,
+                    cursor,
+                    should_cancel=render.stop.is_set,
+                    on_progress=lambda percent: render.report(percent // 2),
+                )
+                if render.stop.is_set():
+                    raise InterruptedError()
+                broll_files = await document_footage(document)
+                await run_in_thread(
+                    render_document,
+                    work,
+                    job_id,
+                    document,
+                    "tiktok",
+                    broll_files,
+                    should_cancel=render.stop.is_set,
+                    on_progress=lambda percent: render.report(50 + percent // 2),
+                )
+                await cap_export_for_plan(task_id, work / f"export-{job_id}.mp4")
+                new_filename = f"combined_{uuid.uuid4().hex}.mp4"
+                clip_path = Path(get_config().temp_dir) / "clips" / new_filename
+                clip_path.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(work / f"export-{job_id}.mp4", clip_path)
+                save_clip_source_ranges(clip_path, ranges, combined_offsets)
+                save_clip_broll(clip_path, [
+                    editor_piece_to_placement(piece)
+                    for piece in mapped_broll(document)
+                    if piece["footage"].key in broll_files
+                ])
+                metadata = await run_in_thread(make_assets, work)
+                # Finish durable export delivery before committing the new clip.
+                # Cleanup may reclaim clip_path immediately after that commit.
+                shutil.copy2(work / f"export-{job_id}.mp4", directory / f"export-{job_id}.mp4")
+                await run_in_thread(storage.persist_editor_export, directory, job_id)
+                reference = await run_in_thread(storage.persist_clip, str(clip_path), task_id)
+                new_id = str(uuid.uuid4())
+                destination = editor_dir(get_config().temp_dir, task_id, new_id, new_filename)
+                destination.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(work / "clean.mp4", destination / "clean.mp4")
+                shutil.copy2(work / "thumbnails.jpg", destination / "thumbnails.jpg")
+                # The new clip opens in the studio without another preparation.
+                await run_in_thread(storage.publish_editor_media, destination)
+                destination_key = editor_key(task_id, new_id, new_filename)
+                await store.finish_prepare(
+                    destination_key, task_id, new_id, new_filename, metadata, document.model_dump()
+                )
+                async with AsyncSessionLocal() as db:
+                    service = TaskService(db)
+                    async with task_edit_transaction(db, task_id):
+                        clips = await service.clip_repo.get_clips_by_task(db, task_id)
+                        if not all(
+                            any(
+                                c["id"] == entry["id"]
+                                and c["filename"] == entry["filename"]
+                                for c in clips
+                            )
+                            for entry in entries
+                        ):
+                            raise ValueError("An input clip changed while combining")
+                        new_id = await service.clip_repo.create_clip(
+                            db,
+                            task_id,
+                            new_filename,
+                            reference,
+                            "00:00",
+                            service._seconds_to_mmss(cursor),
+                            cursor,
+                            " ".join(w["text"] for w in all_words),
+                            0,
+                            "Combined in the clip editor",
+                            max(c["clip_order"] for c in clips) + 1,
+                            clip_id=new_id,
                         )
-                        for entry in entries
-                    ):
-                        raise ValueError("An input clip changed while combining")
-                    new_id = await service.clip_repo.create_clip(
-                        db,
-                        task_id,
-                        new_filename,
-                        reference,
-                        "00:00",
-                        service._seconds_to_mmss(cursor),
-                        cursor,
-                        " ".join(w["text"] for w in all_words),
-                        0,
-                        "Combined in the clip editor",
-                        max(c["clip_order"] for c in clips) + 1,
-                        clip_id=new_id,
-                    )
-                    if reference != str(clip_path):
-                        from ..repositories.media_repository import queue_delete
-                        await queue_delete(db, str(clip_path))
-                    await service.clip_repo.reorder_task_clips(db, task_id)
-                committed = True
-        atomic_json(
-            directory / f"job-{job_id}.json",
-            {"status": "completed", "progress": 100, "clip_id": new_id},
-        )
+                        if reference != str(clip_path):
+                            from ..repositories.media_repository import queue_delete
+                            await queue_delete(db, str(clip_path))
+                        await service.clip_repo.reorder_task_clips(db, task_id)
+                    committed = True
+        await store.finish_job(job_id, job["claim"], "completed", result={"clip_id": new_id})
+        closed = True
     except InterruptedError:
-        atomic_json(
-            directory / f"job-{job_id}.json", {"status": "cancelled", "progress": 0}
-        )
+        closed = True
+        await store.finish_job(job_id, job["claim"], "cancelled")
     except Exception:
-        import logging
-
+        closed = True
         logging.getLogger(__name__).exception("Combining editor drafts failed")
-        atomic_json(
-            directory / f"job-{job_id}.json",
-            {
-                "status": "failed",
-                "progress": 0,
-                "error": "Could not combine drafts. The original clips are unchanged.",
-            },
+        await store.finish_job(
+            job_id,
+            job["claim"],
+            "failed",
+            error="Could not combine drafts. The original clips are unchanged.",
         )
     finally:
+        if not closed and committed:
+            # Interrupted after the clip was saved. A retry would save it twice.
+            try:
+                await asyncio.shield(
+                    store.finish_job(job_id, job["claim"], "completed", result={"clip_id": new_id})
+                )
+            except BaseException:
+                logging.getLogger(__name__).warning("Could not close combine job %s", job_id, exc_info=True)
+        elif not closed:
+            await release_job(job)
         if not committed:
             # Queue exact staged objects. A fresh DB reference check protects
             # against a commit that succeeded before its response was lost.
@@ -750,7 +1228,8 @@ async def combine_editor(ctx, task_id: str, clip_id: str, filename: str, job_id:
                     if path:
                         await queue_delete(db, path, prefix=prefix)
                 await db.commit()
-        try:
-            await run_in_thread(storage.save_editor, directory)
-        except STORAGE_ERRORS:
-            logging.getLogger(__name__).warning("Editor job snapshot retained for upload retry")
+            if destination_key:
+                await store.delete(destination_key)
+        elif storage.enabled:
+            # The download comes from object storage; this copy was scratch.
+            (directory / f"export-{job_id}.mp4").unlink(missing_ok=True)

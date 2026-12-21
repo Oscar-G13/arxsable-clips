@@ -2,6 +2,7 @@
 import functools
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import json
+import logging
 from pathlib import Path
 import shutil
 import subprocess
@@ -141,6 +142,87 @@ def test_original_audio_wins_over_first_dub_and_analysis_uses_128k_track():
     assert mod.pick_audio_format(formats[:1], modest=False) is None
 
 
+def _hls_audio(format_id, format_note, **extra):
+    fmt = {
+        'format_id': format_id,
+        'protocol': 'm3u8_native',
+        'vcodec': 'none',
+        'acodec': None,
+        'format_note': format_note,
+    }
+    fmt.update(extra)
+    return fmt
+
+
+def test_hls_audio_prefers_polish_original_over_english_dub_with_language_preference(caplog):
+    caplog.set_level(logging.INFO)
+    formats = [
+        _hls_audio('233-0', 'English - dubbed-auto', language='en', language_preference=10, abr=48),
+        _hls_audio('233', 'Polish - original', language='pl', language_preference=-1, abr=130),
+    ]
+    picked = mod.pick_hls_audio_format(formats, source_language='pl')
+    assert picked['format_id'] == '233'
+    messages = [
+        record.getMessage()
+        for record in caplog.records
+        if 'hls_audio_selected' in record.getMessage()
+    ]
+    assert len(messages) == 1
+    assert 'format_id=233' in messages[0]
+    assert 'format_note=Polish - original' in messages[0]
+    assert 'language=pl' in messages[0]
+    assert 'language_preference=-1' in messages[0]
+    assert 'candidates=2' in messages[0]
+
+
+def test_hls_audio_rejects_suffixed_track_when_note_omits_dubbed_but_language_mismatches():
+    formats = [
+        _hls_audio('233-0', 'English', language='en-US', language_preference=10, abr=48),
+        _hls_audio('233-1', 'Polish', language='pl-PL', abr=130),
+    ]
+    picked = mod.pick_hls_audio_format(formats, source_language='pl')
+    assert picked['format_id'] == '233-1'
+
+
+def test_hls_audio_prefers_unsuffixed_id_when_original_is_unlabeled():
+    formats = [
+        _hls_audio('233-0', 'English', language_preference=10, abr=48),
+        _hls_audio('233', 'Polish', abr=130),
+    ]
+    assert mod.pick_hls_audio_format(formats)['format_id'] == '233'
+
+
+def test_hls_audio_uses_progressive_original_label_not_client_language():
+    formats = [
+        {
+            'format_id': '140',
+            'protocol': 'https',
+            'vcodec': 'none',
+            'acodec': 'aac',
+            'ext': 'm4a',
+            'abr': 128,
+            'format_note': 'Polish - original',
+            'language': 'pl',
+        },
+        _hls_audio('233-0', 'English', language='en', language_preference=10, abr=48),
+        _hls_audio('233-1', 'Polish', language='pl', language_preference=1, abr=64),
+    ]
+    assert mod.pick_hls_audio_format(formats, source_language='en')['format_id'] == '233-1'
+
+
+def test_audio_description_does_not_beat_spoken_original():
+    described = [
+        _hls_audio('233-1', 'English', language='en', language_preference=10, abr=64),
+        _hls_audio('233-0', 'English descriptive', language='en-desc', language_preference=-10, abr=48),
+    ]
+    assert mod.pick_hls_audio_format(described, source_language='en')['format_id'] == '233-1'
+    noted = [
+        _hls_audio('234-1', 'English', language='en', language_preference=5, abr=64),
+        _hls_audio('234-0', 'English (audio description)', language='en', language_preference=-10, abr=48),
+    ]
+    assert mod.pick_hls_audio_format(noted, source_language='en')['format_id'] == '234-1'
+
+
 def test_legacy_audio_cache_is_invalidated_without_losing_full_source(tmp_path):
     (tmp_path / source.MANIFEST_NAME).write_text(json.dumps({
         'version': 1, 'audio': 'audio.m4a', 'ranges': [{'file': 'old.mp4'}], 'full': 'full.mp4',
@@ -149,6 +231,17 @@ def test_legacy_audio_cache_is_invalidated_without_losing_full_source(tmp_path):
     assert manifest['audio'] is None and manifest['ranges'] == []
     assert manifest['full'] == 'full.mp4'
     assert manifest['audio_policy'] == source.AUDIO_POLICY
+
+
+def test_v1_audio_policy_drops_cached_audio_and_ranges(tmp_path):
+    (tmp_path / source.MANIFEST_NAME).write_text(json.dumps({
+        'version': 1, 'video_id': 'abcdefghijk', 'audio_policy': 'original-v1',
+        'audio': 'audio.m4a', 'ranges': [{'file': 'old.mp4'}], 'full': 'full.mp4',
+    }))
+    manifest = source._load_manifest(tmp_path, 'abcdefghijk')
+    assert manifest['audio'] is None and manifest['ranges'] == []
+    assert manifest['full'] == 'full.mp4'
+    assert manifest['audio_policy'] == 'original-v2'
 
 
 @pytest.fixture(params=['mpegts', 'fmp4'])
@@ -255,3 +348,61 @@ def test_non_keyframe_cuts_keep_later_spans_on_the_source_timeline(hls_server):
         search = reference[lo:int((original+.4)*8000)+len(needle)]
         best = np.argmax(np.correlate(search, needle, mode='valid'))
         assert abs((lo+best)/8000 - original) < .1
+
+
+def test_interrupted_selection_reuses_media_and_keeps_audio_in_sync(hls_server, monkeypatch):
+    import numpy as np
+
+    base, directory, requests = hls_server
+    config = mod.get_config()
+    monkeypatch.setattr(source, 'get_config', lambda: config)
+    monkeypatch.setattr(mod, 'get_config', lambda: config)
+    monkeypatch.setattr(config, 'temp_dir', str(directory))
+    monkeypatch.setattr(config, 'youtube_proxy_url', 'http://unused.example:823')
+    monkeypatch.setattr(config, 'youtube_section_padding_seconds', 0)
+    monkeypatch.setattr(source, '_storage', lambda: None)
+    monkeypatch.setattr(source, 'SECTION_WINDOW_SECONDS', 6)
+    monkeypatch.setattr(mod, '_hls_url', urljoin)
+    monkeypatch.setattr(mod, 'base_proxy_params', lambda *args, **kwargs: {
+        'proxy': '', 'quiet': True, 'logger': Quiet(), 'socket_timeout': 5,
+    })
+    formats = [
+        {'url': base + 'video.m3u8', 'format_id': 'v', 'protocol': 'm3u8_native',
+         'ext': 'mp4', 'height': 90, 'vcodec': 'avc1', 'acodec': 'none'},
+        {'url': base + 'audio.m3u8', 'format_id': 'a', 'protocol': 'm3u8_native',
+         'ext': 'm4a', 'vcodec': 'none', 'acodec': 'aac'},
+    ]
+    info = {'duration': 20, 'formats': formats}
+    monkeypatch.setattr(mod, 'extract_video_info', Mock(side_effect=[
+        info, mod.YouTubeDownloadError('interrupted'),
+    ]))
+
+    def materialize():
+        return source.materialize_clip_source(
+            'https://youtube.com/watch?v=abcdefghijk', 'abcdefghijk',
+            [{'source_ranges': [[1.0, 18.0]]}], task_id='test-worker', duration=20,
+        )
+
+    with pytest.raises(mod.YouTubeDownloadError, match='interrupted'):
+        materialize()
+    assert any(path.startswith('/v000.') for path in requests)
+    requests.clear()
+    monkeypatch.setattr(mod, 'extract_video_info', lambda *args: info)
+    output = materialize()
+    assert not any(path.startswith('/v000.') for path in requests)
+    timeline = source.load_time_map(output)
+    assert timeline.covered_local_range(1, 18) == pytest.approx((0, 17))
+
+    def pcm(path):
+        samples = subprocess.check_output(['ffmpeg', '-v', 'error', '-i', str(path),
+            '-map', '0:a:0', '-ar', '8000', '-f', 'f32le', '-'])
+        return np.frombuffer(samples, dtype=np.float32)
+
+    reference, actual = pcm(directory / 'audio.m3u8'), pcm(output)
+    assert len(actual) / 8000 == pytest.approx(17, abs=0.15)
+    # Verify the audio near the end, after crossing both download boundaries.
+    needle = actual[15*8000:16*8000]
+    window_start = int(15.6*8000)
+    window = reference[window_start:int(17.4*8000)]
+    offset = np.argmax(np.correlate(window, needle, mode='valid'))
+    assert (window_start + offset) / 8000 == pytest.approx(16, abs=0.15)

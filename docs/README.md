@@ -17,6 +17,9 @@ If you are new to the project, start here:
   - Local development commands
   - First-run checklist
   - Production-minded setup notes
+- [Video workers on other machines](./render-worker.md)
+  - What is shared (PostgreSQL, Redis, the bucket) and what is local scratch
+  - Worker-only Compose file and checks
 - [Configuration](./configuration.md)
   - Required API keys
   - DataFast analytics settings
@@ -25,6 +28,10 @@ If you are new to the project, start here:
   - YouTube auth rotation settings
   - Twitch and Kick import providers
   - Feedback and email configuration
+- [Feedback inbox](./feedback.md)
+  - Stored submissions and admin triage
+  - Webhook outbox, retries, SSRF rules, signed JSON payload
+  - Rollout from the Discord environment variables
 - [App Guide](./app-guide.md)
   - Main screens and routes
   - Core user workflows

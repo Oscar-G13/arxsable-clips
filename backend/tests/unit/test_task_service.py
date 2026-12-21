@@ -3,13 +3,14 @@ from datetime import datetime, timezone
 from contextlib import nullcontext
 import hashlib
 from pathlib import Path
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 from src.config import Config
 from src.ai import TRANSCRIPT_ANALYSIS_CACHE_VERSION
 from src.services import task_service as task_service_module
+from src.services.email_previews import ClipPreview, TaskPreviews
 from src.services.task_service import TaskService
 
 
@@ -76,11 +77,14 @@ def build_task_service() -> TaskService:
     service.task_repo.get_task_by_id = AsyncMock(return_value={"status": "queued"})
     service.cache_repo.get_cache = AsyncMock(return_value=None)
     service.cache_repo.upsert_cache = AsyncMock()
+    service.checkpoint_repo.get = AsyncMock(return_value={})
+    service.checkpoint_repo.save = AsyncMock()
     service.task_repo.update_task_runtime_metadata = AsyncMock()
     service.task_repo.update_task_status = AsyncMock()
     service.task_repo.update_task_clips = AsyncMock()
     service.task_repo.get_task_notification_context = AsyncMock(return_value=None)
     service.clip_repo.delete_clips_by_task = AsyncMock(return_value=0)
+    service.clip_repo.get_clips_by_task = AsyncMock(return_value=[])
     service.clip_repo.create_clip = AsyncMock(return_value="clip-1")
     service.video_service.create_single_clip = AsyncMock(return_value=build_clip_result())
     service.video_service.apply_single_transition = AsyncMock(
@@ -206,6 +210,7 @@ async def test_update_clip_captions_passes_stored_task_style(isolated_clip_edits
         "transcript_video_path": tmp_path / "source.mp4",
         "source_ranges": [(10.0, 12.0)],
         "position_y": None,
+        "output_offsets": None,
     }
     assert captured["args"][0].name == "clean.mp4"
     assert rendered[0][0][0] == tmp_path / "source.mp4"
@@ -330,6 +335,85 @@ async def test_process_task_sends_completion_email_when_enabled(monkeypatch):
     )
 
 
+def stub_completion_email(monkeypatch, service):
+    service.task_repo.get_task_notification_context = AsyncMock(
+        return_value={
+            "notify_on_completion": True,
+            "completion_notification_sent_at": None,
+            "source_title": "Demo video",
+            "user_email": "user@example.com",
+        }
+    )
+    service.task_repo.mark_completion_notification_sent = AsyncMock(return_value=True)
+    send = AsyncMock(return_value={"id": "email-1"})
+
+    class FakeTaskCompletionEmailService:
+        def __init__(self, config):
+            pass
+
+        is_configured = True
+
+        async def send_task_completed_email(self, **kwargs):
+            return await send(**kwargs)
+
+    monkeypatch.setattr(task_service_module, "TaskCompletionEmailService", FakeTaskCompletionEmailService)
+    return send
+
+
+@pytest.mark.asyncio
+async def test_completion_email_gets_stills_of_the_top_clips(monkeypatch):
+    service = build_task_service()
+    send = stub_completion_email(monkeypatch, service)
+    service.video_service.process_video_complete.return_value["segments_to_render"] = [
+        {"start": 0, "end": 10}, {"start": 10, "end": 20},
+    ]
+    service.video_service.create_single_clip = AsyncMock(side_effect=[
+        {**build_clip_result(), "path": "/tmp/low.mp4", "hook_title": "Low", "virality_score": 40},
+        {**build_clip_result(), "path": "/tmp/high.mp4", "hook_title": "High", "virality_score": 90},
+    ])
+    # Stills come from the freshly rendered local files, never from storage.
+    clip_preview = MagicMock(side_effect=lambda path, title: ClipPreview(path.name.encode(), title))
+    source_preview = MagicMock(return_value=b"thumb")
+    monkeypatch.setattr(task_service_module, "clip_preview", clip_preview)
+    monkeypatch.setattr(task_service_module, "source_preview", source_preview)
+
+    await service.process_task(
+        task_id="task-1", url="https://www.youtube.com/watch?v=dQw4w9WgXcQ", source_type="youtube",
+    )
+
+    assert [call.args[0] for call in clip_preview.call_args_list] == [Path("/tmp/low.mp4"), Path("/tmp/high.mp4")]
+    assert source_preview.call_args.kwargs == {
+        "source_path": Path("/tmp/source.mp4"), "youtube_video_id": "dQw4w9WgXcQ",
+    }
+    previews = send.await_args.kwargs["previews"]
+    assert previews.source == b"thumb"
+    assert [clip.title for clip in previews.clips] == ["High", "Low"]
+
+
+@pytest.mark.asyncio
+async def test_no_stills_are_taken_when_no_email_will_be_sent(monkeypatch):
+    service = build_task_service()
+    clip_preview = MagicMock()
+    monkeypatch.setattr(task_service_module, "clip_preview", clip_preview)
+
+    await service.process_task(task_id="task-1", url="/tmp/upload.mp4", source_type="video_url")
+
+    clip_preview.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_completion_email_is_sent_without_previews_when_they_fail(monkeypatch):
+    service = build_task_service()
+    send = stub_completion_email(monkeypatch, service)
+    monkeypatch.setattr(task_service_module, "clip_preview", MagicMock(return_value=None))
+    monkeypatch.setattr(task_service_module, "source_preview", MagicMock(return_value=None))
+
+    await service.process_task(task_id="task-1", url="/tmp/upload.mp4", source_type="video_url")
+
+    assert send.await_args.kwargs["previews"] == TaskPreviews()
+    service.task_repo.mark_completion_notification_sent.assert_awaited_once()
+
+
 @pytest.mark.asyncio
 async def test_process_task_skips_completion_email_when_disabled(monkeypatch):
     service = build_task_service()
@@ -436,8 +520,9 @@ async def test_process_task_keeps_generated_clips_standalone():
 
 
 @pytest.mark.asyncio
-async def test_process_task_clears_existing_clips_before_rendering():
+async def test_process_task_preserves_existing_clips_on_retry():
     service = build_task_service()
+    service.clip_repo.get_clips_by_task.return_value = [{"id": "edited-clip", "clip_order": 1}]
     service.task_repo.get_task_notification_context = AsyncMock(
         return_value={
             "notify_on_completion": False,
@@ -455,9 +540,10 @@ async def test_process_task_clears_existing_clips_before_rendering():
         source_type="youtube",
     )
 
-    service.clip_repo.delete_clips_by_task.assert_awaited_once_with(service.db, "task-1")
+    service.clip_repo.delete_clips_by_task.assert_not_awaited()
+    service.video_service.create_single_clip.assert_not_awaited()
     assert any(
-        call.args == (service.db, "task-1", [])
+        call.args == (service.db, "task-1", ["edited-clip"])
         for call in service.task_repo.update_task_clips.await_args_list
     )
 
@@ -630,16 +716,13 @@ async def test_process_task_keeps_successful_output_when_one_render_fails(tmp_pa
         side_effect=[None, build_clip_result()]
     )
 
-    result = await service.process_task(
-        task_id="task-1", url="upload://source.mp4", source_type="video_url"
-    )
-
-    assert result["clips_count"] == 1
+    with pytest.raises(ValueError, match="Your completed clips are saved"):
+        await service.process_task(
+            task_id="task-1", url="upload://source.mp4", source_type="video_url"
+        )
     service.clip_repo.create_clip.assert_awaited_once()
-    service.task_repo.update_task_status.assert_any_await(
-        service.db, "task-1", "completed", progress=100,
-        progress_message="Complete!", expected_statuses=["processing"],
-    )
+    assert service.task_repo.update_task_status.await_args.args[2] == "error"
+    assert service.checkpoint_repo.save.await_args.args[-1] == {"completed_positions": [2]}
 
 
 @pytest.mark.asyncio
@@ -834,3 +917,111 @@ async def test_auto_task_keeps_its_analysis_on_the_source_row():
     service.cache_repo.get_cache.assert_awaited_once()
     (write,) = service.cache_repo.upsert_cache.await_args_list
     assert write.kwargs["analysis_json"] == "{}"
+
+
+@pytest.mark.asyncio
+async def test_finished_task_sends_task_completed(monkeypatch):
+    events = []
+    monkeypatch.setattr(task_service_module, "capture_event", lambda *args: events.append(args))
+    service = build_task_service()
+
+    await service.process_task(
+        task_id="task-1", url="upload://source.mp4", source_type="video_url", user_id="user-1",
+    )
+
+    [(event, user_id, props)] = events
+    assert (event, user_id) == ("task_completed", "user-1")
+    assert props["task_id"] == "task-1"
+    assert props["workflow"] == "highlights"
+    assert props["source_kind"] == "upload"
+    assert props["has_instructions"] is False
+    assert props["clip_count"] >= 1
+    assert isinstance(props["processing_seconds"], float)
+    assert props["cache_hit"] is False
+
+
+@pytest.mark.asyncio
+async def test_failed_task_sends_task_failed_with_its_error_code(monkeypatch):
+    from src.youtube_proxy import YouTubeGeoRestrictedError
+
+    events = []
+    monkeypatch.setattr(task_service_module, "capture_event", lambda *args: events.append(args))
+    service = build_task_service()
+    service.video_service.process_video_complete.side_effect = YouTubeGeoRestrictedError()
+
+    with pytest.raises(YouTubeGeoRestrictedError):
+        await service.process_task(
+            task_id="task-1", url="https://www.youtube.com/watch?v=abcdefghijk",
+            source_type="youtube", user_id="user-1",
+        )
+
+    [(event, user_id, props)] = events
+    assert (event, user_id) == ("task_failed", "user-1")
+    assert props["error_code"] == "youtube_geo_restricted"
+    assert props["source_kind"] == "youtube"
+    assert props["workflow"] == "highlights"
+    # No URL or error text in the event.
+    assert "abcdefghijk" not in repr(props)
+
+
+@pytest.mark.asyncio
+async def test_geo_restriction_has_specific_task_error_and_actionable_message():
+    from src.youtube_proxy import YouTubeGeoRestrictedError
+
+    service = build_task_service()
+    service.video_service.process_video_complete.side_effect = YouTubeGeoRestrictedError()
+    progress = AsyncMock()
+
+    with pytest.raises(YouTubeGeoRestrictedError):
+        await service.process_task(
+            task_id="task-1", url="https://www.youtube.com/watch?v=abcdefghijk",
+            source_type="youtube", user_id="user-1", progress_callback=progress,
+        )
+
+    assert service.task_repo.update_task_runtime_metadata.await_args.kwargs["error_code"] == "youtube_geo_restricted"
+    assert service.task_repo.update_task_status.await_args.kwargs["progress_message"] == str(YouTubeGeoRestrictedError())
+    assert progress.await_args.args == (0, str(YouTubeGeoRestrictedError()), "error")
+
+
+@pytest.mark.asyncio
+async def test_age_restriction_has_specific_task_error_and_actionable_message():
+    from src.youtube_proxy import YouTubeAgeRestrictedError
+
+    service = build_task_service()
+    service.video_service.process_video_complete.side_effect = YouTubeAgeRestrictedError()
+    progress = AsyncMock()
+
+    with pytest.raises(YouTubeAgeRestrictedError):
+        await service.process_task(
+            task_id="task-1", url="https://www.youtube.com/watch?v=abcdefghijk",
+            source_type="youtube", user_id="user-1", progress_callback=progress,
+        )
+
+    assert service.task_repo.update_task_runtime_metadata.await_args.kwargs["error_code"] == "youtube_age_restricted"
+    assert service.task_repo.update_task_status.await_args.kwargs["progress_message"] == str(YouTubeAgeRestrictedError())
+
+
+@pytest.mark.parametrize(
+    ("error", "shown"),
+    [
+        (RuntimeError("ffmpeg source-range render failed: /app/temp/x.mp4"), None),
+        (OSError(28, "No space left on device", "/app/temp/clips/x.mp4"), None),
+        (KeyError("start_time"), None),
+        (Exception(""), None),
+        (Exception("Failed to download video"), "Failed to download video"),
+        (ValueError("No clips could be rendered. Please try again."), "No clips could be rendered. Please try again."),
+    ],
+)
+def test_failure_text_never_shows_internals(error, shown):
+    from src.services.task_service import _GENERIC_ERROR, user_facing_error
+
+    assert user_facing_error(error) == (shown or _GENERIC_ERROR)
+
+
+def test_download_errors_keep_their_wording():
+    from src.services.task_service import user_facing_error
+    from src.stream_source import StreamSourceError
+    from src.youtube_proxy import YouTubeGeoRestrictedError
+
+    assert user_facing_error(StreamSourceError("This VOD is private")) == "This VOD is private"
+    assert user_facing_error(YouTubeGeoRestrictedError()) == str(YouTubeGeoRestrictedError())

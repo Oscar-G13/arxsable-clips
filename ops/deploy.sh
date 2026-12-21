@@ -50,7 +50,7 @@ if ((${#pending[@]})); then
     for file in "${pending[@]}"; do
       version="$(basename "$file")"
       printf '\n-- %s\n' "$version"
-      cat -- "$file"
+      cat -- "$file"; printf "\n;\n"
       printf "\nINSERT INTO schema_migrations(version) VALUES ('%s') ON CONFLICT DO NOTHING;\n" "$version"
     done
     printf 'COMMIT;\n'

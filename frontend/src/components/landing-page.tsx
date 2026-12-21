@@ -49,7 +49,7 @@ import {
   getMarketingLink,
   type MarketingLink,
 } from "@/lib/marketing-links";
-import { GITHUB_URL, HOSTED_APP_URL } from "@/lib/site";
+import { DISCORD_COMMUNITY_URL, GITHUB_URL, HOSTED_APP_URL } from "@/lib/site";
 import { cn } from "@/lib/utils";
 
 type Translate = (key: string, values?: Record<string, string | number>) => string;
@@ -62,6 +62,7 @@ const NAV_LINKS = [
   { href: "#publish", key: "publishing" },
   { href: "#pricing", key: "pricing" },
   { href: "#open-source", key: "openSource" },
+  { href: "/faq", key: "faq" },
   { href: "/blog", key: "blog" },
   { href: "/affiliate", key: "affiliate" },
 ] as const;
@@ -83,7 +84,7 @@ function getPlans(
   planText: ReturnType<typeof useBillingPlanText>,
 ) {
   // The landing page states which platforms scheduling reaches, so it swaps the
-  // generic billing line for its own YouTube (live) / TikTok + Instagram (soon) pair.
+  // generic billing line for YouTube + TikTok (live) and Instagram (soon).
   const showScheduling = socialPublishingStage() !== "off";
   const genericScheduling = planText.t("highlights.scheduling");
   return [
@@ -127,7 +128,7 @@ function getPlans(
         features: [
           ...planText.highlights(plan).filter((line) => line !== genericScheduling),
           // Creator schedules; plans without scheduling can still post right away.
-          ...(scheduling ? [t("pricing.schedulingYoutube")] : showScheduling ? [t("pricing.publishYoutube")] : []),
+          ...(scheduling ? [t("pricing.schedulingPlatforms")] : showScheduling ? [t("pricing.publishPlatforms")] : []),
           t("pricing.hosted.tracking"),
           t("pricing.hosted.exports"),
         ],
@@ -198,7 +199,7 @@ export default function LandingPage() {
             <span className="font-display text-[17px] font-bold tracking-tight">Arx Clips</span>
           </Link>
 
-          <div className="hidden items-center gap-1 md:flex">
+          <div className="hidden items-center gap-1 xl:flex">
             {NAV_LINKS.map(({ href, key }) => {
               const className =
                 "whitespace-nowrap rounded-full px-3 py-1.5 text-sm text-muted-foreground transition-colors hover:bg-muted hover:text-foreground";
@@ -210,7 +211,7 @@ export default function LandingPage() {
             })}
           </div>
 
-          <div className="hidden items-center gap-1 md:flex">
+          <div className="hidden items-center gap-1 xl:flex">
             {authEnabled ? (
               <>
                 <Button asChild variant="ghost" size="sm" className="rounded-full">
@@ -234,7 +235,7 @@ export default function LandingPage() {
             variant="ghost"
             size="icon"
             onClick={() => setMobileNavOpen((open) => !open)}
-            className="rounded-full md:hidden"
+            className="rounded-full xl:hidden"
             aria-label={t("nav.toggleMenu")}
             aria-expanded={mobileNavOpen}
           >
@@ -243,7 +244,7 @@ export default function LandingPage() {
         </nav>
 
         {mobileNavOpen && (
-          <div className="animate-rise mx-auto mt-2 max-w-6xl rounded-3xl border bg-background/95 p-3 shadow-lg backdrop-blur-xl md:hidden">
+          <div className="animate-rise mx-auto mt-2 max-w-6xl rounded-3xl border bg-background/95 p-3 shadow-lg backdrop-blur-xl xl:hidden">
             {NAV_LINKS.map(({ href, key }) => {
               const className =
                 "block rounded-2xl px-4 py-3 text-sm text-muted-foreground transition-colors hover:bg-muted hover:text-foreground";
@@ -289,17 +290,6 @@ export default function LandingPage() {
               className="mb-8 flex flex-wrap items-center justify-center gap-2"
               style={{ animation: "landing-fade-in-up 0.7s ease-out both" }}
             >
-              <a
-                href="#publish"
-                className="group inline-flex items-center gap-2 rounded-full border bg-background py-1 pl-1 pr-3 text-xs font-medium shadow-sm transition-colors hover:border-foreground/20"
-              >
-                <span className="flex items-center gap-1 rounded-full bg-foreground px-2 py-0.5 text-background">
-                  <SocialProviderIcon provider="youtube" className="size-3" />
-                  {t("hero.newLabel")}
-                </span>
-                {t("hero.announcement")}
-                <ArrowRight className="size-3 transition-transform group-hover:translate-x-0.5" />
-              </a>
               <Announcements landing />
             </div>
 
@@ -365,17 +355,17 @@ export default function LandingPage() {
             <span className="hidden h-5 w-px bg-border lg:block" />
             <div className="flex flex-wrap items-center justify-center gap-x-5 gap-y-2">
               <span>{t("hero.publishTo")}</span>
-              <span className="flex items-center gap-1.5 text-foreground/80">
-                <SocialProviderIcon provider="youtube" className="size-4" />
-                YouTube
-              </span>
-              {(["tiktok", "instagram"] as const).map((provider) => (
-                <span key={provider} className="flex items-center gap-1.5 opacity-60">
+              {(["youtube", "tiktok"] as const).map((provider) => (
+                <span key={provider} className="flex items-center gap-1.5 text-foreground/80">
                   <SocialProviderIcon provider={provider} className="size-4" />
-                  {t(`publish.platforms.${provider}Short`)}
+                  {t(`publish.platforms.${provider}`)}
                 </span>
               ))}
-              <ComingSoonTag />
+              <span className="flex flex-wrap items-center gap-1.5 opacity-60">
+                <SocialProviderIcon provider="instagram" className="size-4" />
+                {t("publish.platforms.instagramShort")}
+                <ComingSoonTag />
+              </span>
             </div>
           </Reveal>
         </div>
@@ -546,6 +536,56 @@ export default function LandingPage() {
       </section>
 
       <FaqSection />
+
+      {/* ─── COMMUNITY ─── */}
+      <section id="community" aria-labelledby="community-title" className="relative scroll-mt-24 overflow-hidden border-t py-24 md:py-32">
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-x-0 top-0 h-[34rem] bg-[radial-gradient(currentColor_1px,transparent_1.5px)] bg-[size:22px_22px] text-foreground/[0.13] [mask-image:radial-gradient(ellipse_55%_60%_at_50%_28%,black,transparent)]"
+        />
+        <div className="relative mx-auto max-w-6xl px-6">
+          <Reveal className="flex flex-col items-center text-center">
+            <div className="relative">
+              <div aria-hidden="true" className="absolute inset-0 -z-10 scale-150 rounded-full bg-[#5865f2]/20 blur-2xl" />
+              <div className="flex size-20 items-center justify-center rounded-[22px] border bg-background shadow-[0_18px_40px_-18px_rgba(88,101,242,0.6)]">
+                <Image src="/discord-mark.svg" alt="" width={42} height={31} className="h-auto" />
+              </div>
+            </div>
+            <p className="mt-8 text-sm font-medium text-muted-foreground">{t("community.eyebrow")}</p>
+            <h2
+              id="community-title"
+              className="mt-3 max-w-3xl font-display text-[2.6rem] font-bold leading-[0.98] tracking-[-0.035em] text-balance sm:text-6xl lg:text-7xl"
+            >
+              {t("community.title")}
+            </h2>
+            <p className="mt-6 max-w-xl text-base leading-relaxed text-muted-foreground sm:text-lg">{t("community.body")}</p>
+            <Button asChild size="lg" className="mt-9 h-12 rounded-full bg-[#5865f2] px-7 text-[15px] text-white shadow-[0_10px_30px_-10px_rgba(88,101,242,0.8)] hover:bg-[#4752c4]">
+              <a href={DISCORD_COMMUNITY_URL} target="_blank" rel="noopener noreferrer">
+                {t("community.join")}
+                <ArrowUpRight aria-hidden="true" className="size-4" />
+              </a>
+            </Button>
+          </Reveal>
+
+          <Reveal delay={0.08}>
+            <ol className="mx-auto mt-20 grid max-w-5xl border-t sm:grid-cols-3">
+              {[
+                { key: "showcase", channel: "showcase" },
+                { key: "tips", channel: "creator-tips" },
+                { key: "ideas", channel: "feature-requests" },
+              ].map(({ key, channel }, index) => (
+                <li key={key} className="border-b py-6 sm:border-b-0 sm:px-8 sm:py-8 sm:first:pl-0 sm:[&:not(:first-child)]:border-l">
+                  <div className="flex items-center justify-between font-mono text-xs">
+                    <span className="text-[#4752c4] dark:text-[#a5adff]">#{channel}</span>
+                    <span aria-hidden="true" className="text-muted-foreground/70">0{index + 1}</span>
+                  </div>
+                  <p className="mt-4 font-display text-xl font-bold leading-snug tracking-tight">{t(`community.activities.${key}`)}</p>
+                </li>
+              ))}
+            </ol>
+          </Reveal>
+        </div>
+      </section>
 
       {/* ─── OPEN SOURCE ─── */}
       <section id="open-source" className="scroll-mt-24 border-y bg-canvas py-24 md:py-32">

@@ -10,8 +10,9 @@ import { Toaster } from "@/components/ui/sonner";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { FeedbackButton } from "@/components/feedback-button";
 import { PostHogIdentity } from "@/components/posthog-identity";
+import { ThemeProvider } from "@/components/theme-provider";
 import { intlLocale } from "@/i18n/config";
-import { getSiteUrl } from "@/lib/site";
+import { COMPANY_NAME, getSiteUrl } from "@/lib/site";
 
 const geistSans = Geist({
   variable: "--font-geist-sans",
@@ -33,6 +34,8 @@ const dataFastWebsiteId = process.env.NEXT_PUBLIC_DATAFAST_WEBSITE_ID;
 const dataFastDomain = process.env.NEXT_PUBLIC_DATAFAST_DOMAIN;
 const shouldTrackLocalhost = process.env.NEXT_PUBLIC_DATAFAST_ALLOW_LOCALHOST === "true";
 const isDataFastEnabled = Boolean(dataFastWebsiteId && dataFastDomain);
+// Tilly analytics runs next to DataFast; it only uses its own cookies and window.tilly.
+const tillyWebsiteId = process.env.NEXT_PUBLIC_TILLY_WEBSITE_ID;
 
 export async function generateMetadata(): Promise<Metadata> {
   const t = await getTranslations("metadata");
@@ -47,7 +50,7 @@ export async function generateMetadata(): Promise<Metadata> {
   applicationName: "Arx Clips",
   authors: [{ name: "Arx Clips Team", url: getSiteUrl() }],
   creator: "Arx Clips Team",
-  publisher: "Arx Clips",
+  publisher: COMPANY_NAME,
   category: t("category"),
   icons: {
     icon: "/icon.svg",
@@ -86,7 +89,7 @@ export default async function RootLayout({
   const messages = await getMessages();
 
   return (
-    <html lang={intlLocale(locale)}>
+    <html lang={intlLocale(locale)} suppressHydrationWarning>
       <head>
         {isDataFastEnabled ? (
           <>
@@ -107,18 +110,37 @@ export default async function RootLayout({
             />
           </>
         ) : null}
+        {tillyWebsiteId ? (
+          <>
+            <Script id="tilly-queue" strategy="beforeInteractive">
+              {`window.tilly = window.tilly || function() {
+  window.tilly.q = window.tilly.q || [];
+  window.tilly.q.push(arguments);
+};`}
+            </Script>
+            <Script
+              id="tilly-script"
+              strategy="afterInteractive"
+              src="https://tilly.samihindi.com/js/script.js"
+              data-website-id={tillyWebsiteId}
+              data-allow-localhost={shouldTrackLocalhost ? "true" : undefined}
+            />
+          </>
+        ) : null}
       </head>
       <body className={`${geistSans.variable} ${geistMono.variable} ${syne.variable} antialiased`}>
-        <NextIntlClientProvider locale={locale} messages={messages}>
-          <TooltipProvider>
-            {children}
-            <DataFastIdentity />
-            <PostHogIdentity />
-            <AttributionTracker />
-            <FeedbackButton />
-            <Toaster />
-          </TooltipProvider>
-        </NextIntlClientProvider>
+        <ThemeProvider>
+          <NextIntlClientProvider locale={locale} messages={messages}>
+            <TooltipProvider>
+              {children}
+              <DataFastIdentity />
+              <PostHogIdentity />
+              <AttributionTracker />
+              <FeedbackButton />
+              <Toaster />
+            </TooltipProvider>
+          </NextIntlClientProvider>
+        </ThemeProvider>
       </body>
     </html>
   );

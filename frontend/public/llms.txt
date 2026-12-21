@@ -4,9 +4,27 @@
 
 ## Canonical resources
 
-- Application: https://clips.arxsable.ai/
-- Source: https://github.com/Oscar-G13/arxsable-clips
-- Contact: oscar@arxsable.ai
+## Canonical website
+
+- [Arx Clips](https://clips.arxsable.ai/): Product overview, features, pricing, and hosted application access.
+- [GitHub repository](https://github.com/Oscar-G13/arxsable-clips): Source code, setup instructions, architecture, license, and contribution history.
+- [Arx Clips for iOS](https://apps.apple.com/us/app/supoclip/id6784760040): Native iPhone app on the App Store, backed by the hosted service.
+
+## Product pages
+
+- [AI video clipper](https://clips.arxsable.ai/ai-video-clipper): AI-assisted highlight detection, virality scoring, captions, and exports.
+- [Open-source video clipper](https://clips.arxsable.ai/open-source-video-clipper): Self-hosting, source access, provider choice, and deployment tradeoffs.
+- [YouTube Shorts clipper](https://clips.arxsable.ai/youtube-shorts-clipper): Workflow for repurposing long YouTube videos into vertical Shorts.
+- [Demo](https://clips.arxsable.ai/demo): Real clips generated from a long-form interview, with source timestamps and pipeline steps.
+
+## Guides and comparisons
+
+- [Arx Clips Blog](https://clips.arxsable.ai/blog): Product comparisons and practical video-clipping workflows.
+- [Self-host Arx Clips with Docker Compose](https://clips.arxsable.ai/blog/self-host-arx-clips-docker): Requirements, environment setup, fully local Whisper + Ollama option, and production checklist.
+- [Arx Clips vs OpusClip](https://clips.arxsable.ai/blog/arx-clips-vs-opusclip): Sourced comparison of deployment, pricing model, watermarks, and workflow.
+- [Best free, self-hosted OpusClip alternative](https://clips.arxsable.ai/blog/best-free-opusclip-alternative): When self-hosting the open-source app beats a credit-based tool.
+- [How to clip GTA 6](https://clips.arxsable.ai/blog/how-to-clip-gta-6): What clipping campaigns pay, Rockstar's video rules, and the workflow from a stream VOD to captioned vertical clips.
+- [Arx Clips vs supo.live](https://clips.arxsable.ai/blog/arx-clips-vs-supo-live): Open-source control compared with a hosted live-clipping service.
 
 ## Capabilities
 

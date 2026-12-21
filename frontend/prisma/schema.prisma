@@ -77,6 +77,8 @@ model User {
   default_font_color  String?   @default("#FFFFFF") @db.VarChar(7)
   notify_on_completion Boolean  @default(true)
   default_clip_length  String   @default("auto") @db.VarChar(10)
+  // What the create screen remembers between videos (lib/create-settings.ts).
+  create_settings      Json     @default("{}") @db.JsonB
   product_updates_unsubscribed_at DateTime? @db.Timestamptz
 
   // Monetization and billing
@@ -85,6 +87,7 @@ model User {
   subscription_provider String?   @db.VarChar(20)
   is_admin             Boolean   @default(false)
   stripe_customer_id   String?   @unique @db.VarChar(255)
+  stripe_account_id    String?   @db.VarChar(255)
   stripe_subscription_id String? @unique @db.VarChar(255)
   billing_period_start DateTime? @db.Timestamptz
   billing_period_end   DateTime? @db.Timestamptz
@@ -97,10 +100,13 @@ model User {
   pending_plan_invoice_id String? @db.VarChar(255)
 
   // Relationships
+  stripe_migration StripeAccountMigration?
+  task_idempotency_keys TaskIdempotencyKey[]
   tasks         Task[]
   sessions      Session[]
   accounts      Account[]
   app_settings  AppSetting[]
+  feature_flags_updated FeatureFlag[]
   acquisition   UserAcquisition?
   affiliate     Affiliate?  @relation("AffiliateApplicant")
   reviewed_affiliates Affiliate[] @relation("AffiliateReviewer")
@@ -109,6 +115,7 @@ model User {
   social_posts        SocialPost[]
 
   @@map("users")
+  feature_tours UserFeatureTour[]
 }
 
 // First-touch campaign attribution, written once shortly after sign-up.
@@ -161,6 +168,24 @@ model Affiliate {
   @@map("affiliates")
 }
 
+// Feature flags per platform (backend/src/feature_flags.py), switched in /admin.
+model FeatureFlag {
+  key           String   @id @db.VarChar(64)
+  description   String   @default("")
+  web_enabled   Boolean  @default(false)
+  ios_enabled   Boolean  @default(false)
+  // Admins get the feature on every platform while it is off for everyone else.
+  admins_bypass Boolean  @default(true)
+  updated_by    String?  @db.VarChar(36)
+  created_at    DateTime @default(now()) @db.Timestamptz
+  updated_at    DateTime @default(now()) @updatedAt @db.Timestamptz
+
+  updated_by_user User?  @relation(fields: [updated_by], references: [id], onDelete: SetNull)
+
+  @@index([updated_by], map: "idx_feature_flags_updated_by")
+  @@map("feature_flags")
+}
+
 model AppSetting {
   setting_key     String   @id @db.VarChar(100)
   encrypted_value String
@@ -173,6 +198,19 @@ model AppSetting {
 
   @@index([updated_by])
   @@map("app_settings")
+}
+
+// Keep the original response available even after the task is deleted.
+model TaskIdempotencyKey {
+  user_id         String
+  idempotency_key String
+  request_hash    String
+  task_id         String
+  created_at      DateTime @default(now()) @db.Timestamptz
+  user            User     @relation(fields: [user_id], references: [id], onDelete: Cascade, onUpdate: NoAction)
+
+  @@id([user_id, idempotency_key])
+  @@map("task_idempotency_keys")
 }
 
 // Durable billing charges with failure refunds. No task/user relation: deletion must retain usage
@@ -188,6 +226,17 @@ model MinuteUsageEvent {
 
   @@index([user_id, created_at], map: "ix_minute_usage_events_user_created")
   @@map("minute_usage_events")
+}
+
+// AI edit usage survives task/clip deletion. The backend reserves and refunds requests.
+model AIEditUsageEvent {
+  job_id      String    @id @db.VarChar(32)
+  user_id     String
+  created_at  DateTime  @default(now()) @db.Timestamptz
+  refunded_at DateTime? @db.Timestamptz
+
+  @@index([user_id, created_at], map: "ix_ai_edit_usage_events_user_created")
+  @@map("ai_edit_usage_events")
 }
 
 model Task {
@@ -400,8 +449,40 @@ model StripeWebhookEvent {
   id         String   @id
   type       String
   created_at DateTime @default(now()) @db.Timestamptz
+  status String @default("processed") @db.VarChar(20)
+  claim_token String? @db.VarChar(255)
+  lease_expires_at DateTime? @db.Timestamptz
 
   @@map("stripe_webhook_events")
+}
+
+model StripeAccountMigration {
+  id String @id @db.VarChar(255)
+  user_id String @unique @db.VarChar(255)
+  user User @relation(fields: [user_id], references: [id], onDelete: Cascade)
+  source_account String @db.VarChar(255)
+  source_customer String @db.VarChar(255)
+  source_subscription String @db.VarChar(255)
+  destination_account String @db.VarChar(255)
+  destination_customer String @db.VarChar(255)
+  destination_subscription String? @db.VarChar(255)
+  destination_schedule String? @db.VarChar(255)
+  stage String @db.VarChar(32)
+  revision Int @default(0)
+  paid_through DateTime @db.Timestamptz
+  source_stopped_verified Boolean @default(false)
+  source_resumed_verified Boolean @default(false)
+  destination_disabled_verified Boolean @default(false)
+  destination_paid_invoice String? @db.VarChar(255)
+  cancellation_requested Boolean @default(false)
+  recovery_required Boolean @default(false)
+  review_reason String? @db.Text
+  livemode Boolean
+  updated_at DateTime @default(now()) @updatedAt @db.Timestamptz
+
+  @@unique([source_account, source_customer])
+  @@unique([destination_account, destination_customer])
+  @@map("stripe_account_migrations")
 }
 
 model RevenueCatWebhookEvent {
@@ -410,4 +491,19 @@ model RevenueCatWebhookEvent {
   created_at DateTime @default(now()) @db.Timestamptz
 
   @@map("revenuecat_webhook_events")
+}
+
+/// One row per account and feature tour (lib/feature-tours.ts): shown, then completed or dismissed.
+model UserFeatureTour {
+  user_id      String    @db.VarChar(36)
+  tour_id      String    @db.VarChar(64)
+  shown_at     DateTime  @default(now()) @db.Timestamptz
+  completed_at DateTime? @db.Timestamptz
+  dismissed_at DateTime? @db.Timestamptz
+  last_step    Int?
+  user         User      @relation(fields: [user_id], references: [id], onDelete: Cascade)
+
+  @@id([user_id, tour_id])
+  @@index([tour_id], map: "ix_user_feature_tours_tour")
+  @@map("user_feature_tours")
 }

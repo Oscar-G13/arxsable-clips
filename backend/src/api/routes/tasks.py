@@ -4,9 +4,10 @@ Task API routes using refactored architecture.
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.encoders import jsonable_encoder
-from fastapi.responses import FileResponse, RedirectResponse
+from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse
 from starlette.background import BackgroundTask
-from ...media_storage import MediaStorage, is_s3, media_work
+from ...media_storage import MediaStorage, STORAGE_ERRORS, is_s3, media_work
+from sqlalchemy.exc import TimeoutError as PoolTimeout
 from sqlalchemy.ext.asyncio import AsyncSession
 from sse_starlette.sse import EventSourceResponse
 from pathlib import Path
@@ -19,24 +20,45 @@ import re
 import secrets
 import math
 import asyncio
+from datetime import datetime, timezone
+import hashlib
 import time
 from ...utils.async_helpers import run_in_thread
+from ... import clip_archive
 
 from ...repositories.generation_allowance_guard import generation_allowance_guard, GenerationAllowanceBusy
 from ...repositories.task_run_guard import task_run_guard, TaskRunBusy
 from ...repositories.task_repository import TaskRepository
+from ...repositories.task_idempotency_repository import (
+    TaskIdempotencyConflict,
+    TaskIdempotencyReplay,
+    find_task_for_key,
+    claim_key,
+)
 from ...database import get_db
 from ...database import AsyncSessionLocal
 from ...services.task_service import TaskService
 from ...services.video_service import VideoService
+from ...media.upload_ingest import foreign_upload
+from ...repositories.upload_repository import get_stored_upload
 from ...services.billing_service import BillingService, BillingLimitExceeded
 from ...auth_headers import resolve_authenticated_user_id
+from ...analytics import capture_clip_export, capture_event, request_client, source_kind
+from ...feature_flags import client_platform
+from ...source_identity import (
+    duplicate_source_response,
+    source_admission_lock,
+    source_key_for_url,
+)
 from ...workers.job_queue import JobQueue
+from ..pool_timeout import pool_busy
 from ...workers.progress import ProgressTracker
 from ...config import get_config
-from ...youtube_utils import async_get_youtube_video_info
+from ...youtube_utils import async_get_youtube_video_info, canonical_youtube_url, has_verified_duration
+from ...youtube_proxy import YouTubeAgeRestrictedError, YouTubeGeoRestrictedError
 from ...stream_source import (
     PREFLIGHT_DEADLINE_SECONDS as STREAM_PREFLIGHT_DEADLINE_SECONDS,
+    StreamDurationUnavailableError,
     StreamSourceError,
     fetch_stream_info,
 )
@@ -50,11 +72,42 @@ from ...clip_cleanup import (
 from ...video_utils import VALID_OUTPUT_FORMATS
 from ...admin_auth import require_admin_user, user_is_admin
 from ...source_submission import SourceAttempt
+from ...workflows.contracts import workflow_spec_from_task
+from ...workflows.errors import WorkflowRequestError
+from ...workflows.options import (
+    check_source_duration,
+    parse_workflow_request,
+    workflow_not_available,
+    allowed_workflows,
+    workflow_allowed_for,
+    workflows_info,
+)
 import redis.asyncio as redis
 from ...clip_editor import export_with_preset, EXPORT_PRESETS
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/tasks", tags=["tasks"])
+
+
+class _DurationUnavailable(Exception):
+    """Metadata came back, but with no positive length."""
+
+
+def _duration_unavailable_error(platform: str) -> HTTPException:
+    # Zero/missing length is what an in-progress livestream reports, but a
+    # provider glitch can too, so this says "may be", never "is".
+    return HTTPException(
+        status_code=422,
+        detail={
+            "code": "VIDEO_DURATION_UNAVAILABLE",
+            "message": (
+                f"We couldn't verify this {platform} video's length. It may be a "
+                "livestream that's still in progress, which isn't supported yet. "
+                "If it's a finished video, try again shortly; otherwise wait until "
+                "the stream ends and use the completed recording. No minutes were used."
+            ),
+        },
+    )
 
 
 async def _preflight_youtube_source(url: str, duration_limit: int) -> Dict[str, Any]:
@@ -64,14 +117,34 @@ async def _preflight_youtube_source(url: str, duration_limit: int) -> Dict[str, 
     timeout_seconds = get_config().youtube_preflight_timeout_seconds
     try:
         metadata = await asyncio.wait_for(
-            async_get_youtube_video_info(url),
+            async_get_youtube_video_info(url, deadline=time.monotonic() + timeout_seconds),
             timeout=timeout_seconds,
         )
-        duration = (metadata or {}).get("duration")
-        if isinstance(duration, bool) or not isinstance(duration, (int, float)):
-            raise ValueError("Missing video duration")
-        if not math.isfinite(duration) or duration <= 0:
-            raise ValueError("Invalid video duration")
+        if metadata is None:
+            raise ValueError("No metadata provider answered")
+        if metadata.get("age_restricted"):
+            raise YouTubeAgeRestrictedError()
+        if not has_verified_duration(metadata):
+            raise _DurationUnavailable()
+        duration = metadata["duration"]
+    except _DurationUnavailable:
+        raise _duration_unavailable_error("YouTube") from None
+    except YouTubeGeoRestrictedError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "YOUTUBE_GEO_RESTRICTED",
+                "message": f"{exc} No minutes were used.",
+            },
+        ) from None
+    except YouTubeAgeRestrictedError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "YOUTUBE_AGE_RESTRICTED",
+                "message": f"{exc} No minutes were used.",
+            },
+        ) from None
     except TimeoutError:
         logger.warning(
             "YouTube metadata preflight timed out after %s seconds",
@@ -124,9 +197,11 @@ async def _preflight_stream_source(url: str, source: str, duration_limit: int) -
             run_in_thread(fetch_stream_info, url, deadline_seconds=STREAM_PREFLIGHT_DEADLINE_SECONDS),
             timeout=STREAM_PREFLIGHT_DEADLINE_SECONDS + 5,
         )
-        duration = (metadata or {}).get("duration")
-        if isinstance(duration, bool) or not isinstance(duration, (int, float)) or not math.isfinite(duration) or duration <= 0:
-            raise ValueError("Invalid video duration")
+        if not has_verified_duration(metadata):
+            raise _DurationUnavailable()
+        duration = metadata["duration"]
+    except (StreamDurationUnavailableError, _DurationUnavailable):
+        raise _duration_unavailable_error(source.title()) from None
     except StreamSourceError as exc:
         raise HTTPException(status_code=422, detail={"code": "VIDEO_UNAVAILABLE", "message": str(exc)}) from None
     except Exception:
@@ -149,10 +224,17 @@ def _stream_resolution_metadata(metadata: Dict[str, Any] | None) -> Dict[str, An
     }
 
 
-async def _preflight_upload_source(url: str, user_id: str, duration_limit: int) -> float:
+async def _preflight_upload_source(url: str, user_id: str, duration_limit: int, db=None) -> float:
     """Read an uploaded video's length so its minutes are charged up front."""
+    reference = None
+    if db is not None and isinstance(url, str) and url.startswith("upload://") and not url.startswith("upload://s3/"):
+        row = await get_stored_upload(db, url)
+        reference = row.storage_reference if row is not None else None
     try:
-        duration = await run_in_thread(VideoService.probe_upload_duration, url, user_id)
+        if reference:
+            duration = await run_in_thread(VideoService.probe_upload_duration, url, user_id, reference)
+        else:
+            duration = await run_in_thread(VideoService.probe_upload_duration, url, user_id)
         if not math.isfinite(duration) or duration <= 0:
             raise ValueError("Invalid video duration")
     except Exception:
@@ -338,20 +420,28 @@ async def _require_task_owner(
     return task
 
 
+async def _authorize_task_reader(
+    request: Request, task_service: TaskService, db: AsyncSession, task_id: str
+):
+    """Owner, or an admin reading a task that is still active. Returns (user_id, task)."""
+    user_id, task = await _load_task_for_user(request, task_service, db, task_id)
+
+    if task.get("user_id") == user_id:
+        return user_id, task
+    if task.get("status") in ADMIN_READABLE_TASK_STATUSES and await user_is_admin(
+        db, user_id
+    ):
+        return user_id, task
+
+    raise HTTPException(status_code=403, detail="Not authorized for this task")
+
+
 async def _require_task_reader(
     request: Request, task_service: TaskService, db: AsyncSession, task_id: str
 ):
     """Owner, or an admin reading a task that is still active."""
-    user_id, task = await _load_task_for_user(request, task_service, db, task_id)
-
-    if task.get("user_id") == user_id:
-        return task
-    if task.get("status") in ADMIN_READABLE_TASK_STATUSES and await user_is_admin(
-        db, user_id
-    ):
-        return task
-
-    raise HTTPException(status_code=403, detail="Not authorized for this task")
+    _user_id, task = await _authorize_task_reader(request, task_service, db, task_id)
+    return task
 
 
 PUBLIC_TASK_FIELDS = {
@@ -359,6 +449,7 @@ PUBLIC_TASK_FIELDS = {
     "source_type",
     "status",
     "clips_count",
+    "workflow",
     "created_at",
     "updated_at",
 }
@@ -380,15 +471,60 @@ PUBLIC_CLIP_FIELDS = {
     "shareability_score",
     "hook_type",
     "hook_title",
+    "part_number",
+    "workflow_role",
 }
+
+
+def _pick(value: Any, keys: tuple[str, ...]) -> Dict[str, Any]:
+    if not isinstance(value, dict):
+        return {}
+    return {key: value[key] for key in keys if key in value}
+
+
+def _picked_list(value: Any, keys: tuple[str, ...]) -> list[Dict[str, Any]]:
+    if not isinstance(value, list):
+        return []
+    return [_pick(item, keys) for item in value if isinstance(item, dict)]
+
+
+def _public_workflow_plan(plan: Any) -> Optional[Dict[str, Any]]:
+    """The share-safe subset of ``tasks.workflow_plan``: titles and labels, no
+    unit ids, ranges, summaries, captions or errors."""
+    if not isinstance(plan, dict):
+        return None
+    public = _pick(plan, ("version", "workflow", "title"))
+    if "notes" in plan:
+        public["notes"] = _picked_list(plan["notes"], ("code", "params"))
+    if "parts" in plan:
+        public["parts"] = _picked_list(plan["parts"], ("part_number", "title"))
+    if "points" in plan:
+        public["points"] = _picked_list(plan["points"], ("label",))
+    if "beats" in plan:
+        public["beats"] = _picked_list(plan["beats"], ("role",))
+    if "topic" in plan:
+        public["topic"] = _pick(plan["topic"], ("query", "canonical", "coverage", "found"))
+    return public
+
+
+def _public_workflow_meta(meta: Any) -> Dict[str, Any]:
+    """The share-safe subset of ``generated_clips.workflow_meta``."""
+    public = _pick(meta, ("title", "ends_on", "part_count"))
+    if isinstance(meta, dict) and "points" in meta:
+        public["points"] = _picked_list(meta["points"], ("label", "kind", "range_index", "output_start"))
+    if isinstance(meta, dict) and "beats" in meta:
+        public["beats"] = _picked_list(meta["beats"], ("role", "range_index", "output_start"))
+    return public
 
 
 def _build_public_task(task: Dict[str, Any], share_token: str) -> Dict[str, Any]:
     """Return only fields intended for anyone holding the share URL."""
     public_task = {key: task.get(key) for key in PUBLIC_TASK_FIELDS}
+    public_task["workflow_plan"] = _public_workflow_plan(task.get("workflow_plan"))
     public_task["clips"] = []
     for clip in task.get("clips", []):
         public_clip = {key: clip.get(key) for key in PUBLIC_CLIP_FIELDS}
+        public_clip["workflow_meta"] = _public_workflow_meta(clip.get("workflow_meta"))
         public_clip["video_url"] = (
             f"/tasks/shared/{share_token}/clips/{clip['id']}/file"
         )
@@ -414,6 +550,77 @@ async def list_tasks(
     except Exception as e:
         logger.error(f"Error retrieving user tasks: {e}")
         raise HTTPException(status_code=500, detail=f"Error retrieving tasks: {str(e)}")
+
+
+def _request_idempotency_key(request: Request) -> str:
+    headers = getattr(request, "headers", None)
+    getter = getattr(headers, "get", None)
+    if getter is None:
+        return ""
+    raw = getter("idempotency-key")
+    if raw is None or not str(raw).strip():
+        return ""
+    key = str(raw).strip()
+    if not re.fullmatch(r"[A-Za-z0-9._:-]{8,200}", key):
+        raise HTTPException(status_code=400, detail="Invalid idempotency key")
+    return key
+
+
+def _upload_request_key(request: Request, url: str, options: Dict[str, Any]) -> str | None:
+    """Stable id for one upload plus the options that change the job.
+
+    A missing header still matches an identical retry. YouTube and other
+    links are not deduped here.
+    """
+    header = _request_idempotency_key(request)
+    if not isinstance(url, str) or not url.startswith("upload://"):
+        return None
+    payload = json.dumps(options, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(f"{header}\n{payload}".encode()).hexdigest()
+
+
+def _queued_upload_task(task_id: str, job_id: str | None) -> Dict[str, Any]:
+    return {
+        "task_id": task_id,
+        "job_id": job_id or task_id,
+        "message": "Task already queued",
+    }
+
+
+def _task_idempotency(request: Request, options: Dict[str, Any], title: Any) -> tuple[str, str] | None:
+    """``(key, request_hash)`` when the client sent an Idempotency-Key.
+
+    The hash covers the normalized options and title, so a retry that only
+    spells an option differently is still the same request.
+    """
+    key = _request_idempotency_key(request)
+    if not key:
+        return None
+    payload = json.dumps({"options": options, "title": title}, sort_keys=True, separators=(",", ":"), default=str)
+    return key, hashlib.sha256(payload.encode()).hexdigest()
+
+
+async def _replay_task(db, user_id: str, idempotency: tuple[str, str]) -> Dict[str, Any] | None:
+    """The response for a task this key already created, if any."""
+    try:
+        row = await find_task_for_key(db, user_id, *idempotency)
+    except TaskIdempotencyConflict as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={"code": "IDEMPOTENCY_KEY_REUSED", "message": str(exc)},
+        ) from None
+    return None if row is None else _queued_upload_task(row.id, row.job_id)
+
+
+async def _bind_existing_task(db, user_id, idempotency, response):
+    """Remember a successful deduplication even after the active task finishes."""
+    if not idempotency:
+        return response
+    if await claim_key(db, user_id, *idempotency, response["task_id"]):
+        await db.commit()
+        return response
+    # Another request already bound this key. Its hash must match.
+    return await _replay_task(db, user_id, idempotency) or response
 
 
 @router.post("/")
@@ -442,6 +649,7 @@ async def _create_task(request: Request, db: AsyncSession, attempt: SourceAttemp
         raise HTTPException(status_code=400, detail="Source URL is required")
     user_id = await _get_user_id_from_headers(request, db)
     attempt.note_user(user_id)
+    attempt.note_workflow(data.get("workflow"))
 
     # Get font options
     font_options = data.get("font_options", {})
@@ -468,9 +676,67 @@ async def _create_task(request: Request, db: AsyncSession, attempt: SourceAttemp
         clip_length = validate_clip_length(data.get("clip_length", "auto"))
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from None
+    try:
+        workflow_spec = parse_workflow_request(data, clip_length)
+    except WorkflowRequestError as exc:
+        raise HTTPException(status_code=exc.status, detail=exc.to_detail()) from None
+    if not workflow_spec.legacy and not await workflow_allowed_for(
+        db, user_id, workflow_spec.workflow, platform=client_platform(request)
+    ):
+        error = workflow_not_available()
+        raise HTTPException(status_code=error.status, detail=error.to_detail())
+    workflow_options = workflow_spec.options.to_json()
     cleanup_settings = new_task_cleanup_settings(data)
     if not raw_source or not raw_source.get("url"):
         raise HTTPException(status_code=400, detail="Source URL is required")
+
+    upload_options = {
+        "url": raw_source["url"],
+        "font_family": font_family,
+        "font_size": font_size,
+        "font_color": font_color,
+        "caption_template": caption_template,
+        "include_broll": include_broll,
+        "processing_mode": processing_mode,
+        "output_format": output_format,
+        "add_subtitles": add_subtitles,
+        "clip_length": clip_length,
+        "cleanup_settings": cleanup_settings,
+    }
+    if not workflow_spec.legacy:
+        # Plain highlights keep their existing key. The key is a hash, so topic
+        # and instructions never leave the process.
+        upload_options["workflow"] = workflow_spec.workflow
+        upload_options["workflow_options"] = workflow_options
+    upload_request_key = _upload_request_key(request, raw_source["url"], upload_options)
+    # A keyed request answers with the task the key made, however long ago
+    # within retention. Unkeyed upload retries keep the short-window dedupe.
+    idempotency = _task_idempotency(request, upload_options, raw_source.get("title"))
+    if idempotency and db is not None:
+        replay = await _replay_task(db, user_id, idempotency)
+        if replay is not None:
+            return replay
+    if upload_request_key and db is not None:
+        existing = await TaskRepository.find_recent_upload_task(db, user_id, upload_request_key)
+        if existing is not None:
+            return await _bind_existing_task(
+                db, user_id, idempotency,
+                _queued_upload_task(existing.id, existing.job_id),
+            )
+
+    # Same video already queued or rendering: hand back that task. This is
+    # before preflight and before any minute charge. Callers that unit-test
+    # the route without a database skip the lookup.
+    source_key = None
+    if db is not None:
+        source_key = await source_key_for_url(db, user_id, raw_source["url"].strip())
+        if source_key:
+            existing = await TaskRepository.find_active_source_task(db, user_id, source_key)
+            if existing is not None:
+                return await _bind_existing_task(
+                    db, user_id, idempotency,
+                    duplicate_source_response(str(existing.id), existing.job_id),
+                )
 
     try:
         billing_service = BillingService(db)
@@ -486,6 +752,10 @@ async def _create_task(request: Request, db: AsyncSession, attempt: SourceAttemp
             if not str(raw_source["url"]).strip().lower().startswith(("http://", "https://")):
                 raise
             raise HTTPException(status_code=422, detail=str(exc)) from None
+        if source_type == "youtube":
+            # Shorts, live, share and embed links all become watch?v=ID, so the
+            # stored source, downloads and caches see one form per video.
+            raw_source["url"] = canonical_youtube_url(raw_source["url"]) or raw_source["url"]
         source_title = raw_source.get("title")
         stream_metadata: Dict[str, Any] | None = None
         if source_type == "youtube":
@@ -499,27 +769,65 @@ async def _create_task(request: Request, db: AsyncSession, attempt: SourceAttemp
             source_title = source_title or stream_metadata.get("title") or f"{source_type.title()} Video"
             duration_seconds = float(stream_metadata["duration"])
         else:
+            if await foreign_upload(db, raw_source["url"], user_id):
+                raise HTTPException(status_code=404, detail="Video file not found")
             duration_seconds = await _preflight_upload_source(
-                raw_source["url"], user_id, billing["max_upload_duration_seconds"]
+                raw_source["url"], user_id, billing["max_upload_duration_seconds"], db
             )
+
+        try:
+            check_source_duration(workflow_spec, duration_seconds)
+        except WorkflowRequestError as exc:
+            raise HTTPException(status_code=exc.status, detail=exc.to_detail()) from None
 
         async with generation_allowance_guard(
             db, user_id, enabled=runtime_config.monetization_enabled
         ):
+            if idempotency:
+                # Admissions are serialized here. A retry that waited on the
+                # original must get its task, not a limit error after its charge.
+                replay = await _replay_task(db, user_id, idempotency)
+                if replay is not None:
+                    return replay
             await billing_service.assert_can_create_task(user_id, duration_seconds)
-            # Create task
-            task_id = await task_service.create_task_with_source(
-                user_id=user_id,
-                url=raw_source["url"],
-                title=source_title,
-                font_family=font_family,
-                font_size=font_size,
-                font_color=font_color,
-                caption_template=caption_template,
-                include_broll=include_broll,
-                processing_mode=processing_mode,
-                source_duration_seconds=math.ceil(duration_seconds),
-            )
+            async with source_admission_lock(db, user_id, source_key):
+                if source_key:
+                    existing = await TaskRepository.find_active_source_task(
+                        db, user_id, source_key
+                    )
+                    if existing is not None:
+                        return await _bind_existing_task(
+                            db, user_id, idempotency,
+                            duplicate_source_response(str(existing.id), existing.job_id),
+                        )
+                try:
+                    task_id = await task_service.create_task_with_source(
+                        user_id=user_id,
+                        url=raw_source["url"],
+                        title=source_title,
+                        font_family=font_family,
+                        font_size=font_size,
+                        font_color=font_color,
+                        caption_template=caption_template,
+                        include_broll=include_broll,
+                        processing_mode=processing_mode,
+                        source_duration_seconds=math.ceil(duration_seconds),
+                        upload_request_key=upload_request_key,
+                        workflow=workflow_spec.workflow,
+                        workflow_options=workflow_options,
+                        **({"idempotency": idempotency} if idempotency else {}),
+                    )
+                except TaskIdempotencyReplay:
+                    # A concurrent request with this key committed its task first
+                    # (self-hosted creates aren't serialized). Ours rolled back.
+                    replay = await _replay_task(db, user_id, idempotency)
+                    if replay is None:
+                        raise
+                    return replay
+            if getattr(task_service, "reused_upload_task", False):
+                return await _bind_existing_task(db, user_id, idempotency, _queued_upload_task(
+                    task_id, getattr(task_service, "reused_upload_job_id", None)
+                ))
 
             try:
                 # Persist retry options before submitting the job; Redis remains a legacy cache.
@@ -530,6 +838,8 @@ async def _create_task(request: Request, db: AsyncSession, attempt: SourceAttemp
                         {
                             "processing_job_id": processing_job_id,
                             "clip_length": clip_length,
+                            "enqueued_at": datetime.now(timezone.utc).isoformat(),
+                            **({"source_key": source_key} if source_key else {}),
                             **_stream_resolution_metadata(stream_metadata),
                         },
                         source_url=raw_source["url"],
@@ -571,6 +881,22 @@ async def _create_task(request: Request, db: AsyncSession, attempt: SourceAttemp
                 raise
 
             logger.info(f"Task {task_id} created and job {job_id} enqueued")
+            capture_event(
+                "task_created",
+                user_id,
+                {
+                    "task_id": task_id,
+                    "workflow": workflow_spec.workflow,
+                    "source_kind": source_kind(source_type, raw_source["url"]),
+                    "source_duration_seconds": math.ceil(duration_seconds),
+                    "has_instructions": bool(workflow_spec.options.instructions),
+                    "plan": billing.get("plan") if isinstance(billing, dict) else None,
+                    "client": request_client(request),
+                    "processing_mode": processing_mode,
+                    "output_format": output_format,
+                    "clip_length": clip_length,
+                },
+            )
 
             return {
                 "task_id": task_id,
@@ -585,6 +911,10 @@ async def _create_task(request: Request, db: AsyncSession, attempt: SourceAttemp
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
     except BillingLimitExceeded as e:
+        if idempotency and db is not None:
+            replay = await _replay_task(db, user_id, idempotency)
+            if replay is not None:
+                return replay
         raise HTTPException(
             status_code=402,
             detail={
@@ -615,6 +945,13 @@ async def get_billing_summary(request: Request, db: AsyncSession = Depends(get_d
             status_code=500,
             detail=f"Error retrieving billing summary: {str(e)}",
         )
+
+
+@router.get("/workflows")
+async def get_workflows(request: Request, db: AsyncSession = Depends(get_db)):
+    """What the authenticated user can make on this platform, with each workflow's limits."""
+    user_id = await _get_user_id_from_headers(request, db)
+    return workflows_info(await allowed_workflows(db, user_id, platform=client_platform(request)))
 
 
 @router.get("/shared/{share_token}")
@@ -917,7 +1254,7 @@ async def get_clip_file(
     """Serve a clip file after verifying task ownership."""
     try:
         task_service = TaskService(db)
-        await _require_task_reader(request, task_service, db, task_id)
+        task = await _require_task_reader(request, task_service, db, task_id)
         clip = await task_service.clip_repo.get_clip_by_id(db, clip_id)
         if not clip or clip.get("task_id") != task_id:
             raise HTTPException(status_code=404, detail="Clip not found")
@@ -925,10 +1262,14 @@ async def get_clip_file(
         if is_s3(clip["file_path"]):
             await db.close()
             url = await run_in_thread(MediaStorage().signed_url, clip["file_path"], clip["filename"], attachment=download)
+            if download:
+                capture_clip_export(request, task, surface="original", format="original")
             return RedirectResponse(url, status_code=307, headers={"Cache-Control": "private, no-store"})
         clip_path = Path(clip["file_path"])
         if not clip_path.exists():
             raise HTTPException(status_code=404, detail="Clip file not found")
+        if download:
+            capture_clip_export(request, task, surface="original", format="original")
 
         # Release the DB connection before streaming: FastAPI keeps a
         # `Depends(get_db)` session open for the full response lifetime, and a
@@ -947,9 +1288,83 @@ async def get_clip_file(
         )
     except HTTPException:
         raise
+    except PoolTimeout:
+        raise pool_busy(request) from None
     except Exception as e:
         logger.error(f"Error serving clip file: {e}")
         raise HTTPException(status_code=500, detail=f"Error serving clip file: {str(e)}")
+
+
+async def _prepare_clip_archive(request: Request, db: AsyncSession, task_id: str):
+    """Authorize like a single-clip download and list the clip files that exist."""
+    task_service = TaskService(db)
+    user_id, task = await _authorize_task_reader(request, task_service, db, task_id)
+    clips = await task_service.clip_repo.get_clips_by_task(db, task_id)
+    # Release the DB connection before storage lookups and the long stream;
+    # see get_clip_file.
+    await db.close()
+    try:
+        entries = await run_in_thread(
+            clip_archive.resolve_entries, clips, MediaStorage(), task.get("workflow")
+        )
+    except STORAGE_ERRORS:
+        logger.exception("Could not list clip files for task %s", task_id)
+        raise HTTPException(
+            status_code=503,
+            detail="Clip storage is unavailable right now. Please try again shortly.",
+        ) from None
+    if not entries:
+        raise HTTPException(
+            status_code=404,
+            detail="This generation has no clip files to download.",
+        )
+    return user_id, task, entries
+
+
+@router.get("/{task_id}/clips/zip/preflight")
+async def preflight_clip_archive(
+    task_id: str,
+    request: Request,
+    db: AsyncSession = Depends(get_db, scope="function"),
+):
+    """Check a ZIP download would start, so a browser can surface errors first."""
+    user_id, task, entries = await _prepare_clip_archive(request, db, task_id)
+    if await clip_archive.archive_in_progress(user_id):
+        raise HTTPException(
+            status_code=429,
+            detail="A ZIP download of your clips is already in progress. Wait for it to finish, then try again.",
+        )
+    return {
+        "filename": clip_archive.archive_filename(task.get("source_title")),
+        "clip_count": len(entries),
+        "total_bytes": sum(entry.size for entry in entries),
+    }
+
+
+@router.get("/{task_id}/clips/zip")
+async def download_clip_archive(
+    task_id: str,
+    request: Request,
+    db: AsyncSession = Depends(get_db, scope="function"),
+):
+    """Stream every existing clip of the task as one ZIP, built on the fly."""
+    user_id, task, entries = await _prepare_clip_archive(request, db, task_id)
+    try:
+        slot = await clip_archive.ArchiveSlot(user_id).acquire()
+    except clip_archive.ClipArchiveBusy as exc:
+        raise HTTPException(status_code=429, detail=str(exc)) from None
+    filename = clip_archive.archive_filename(task.get("source_title"))
+    capture_clip_export(request, task, surface="zip", format="zip", clip_count=len(entries))
+    return StreamingResponse(
+        clip_archive.stream_with_slot(entries, MediaStorage(), slot),
+        media_type="application/zip",
+        headers={
+            "Content-Disposition": clip_archive.content_disposition(filename),
+            "Cache-Control": "private, no-store",
+            # Let nginx pass chunks through instead of buffering the archive.
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @router.patch("/{task_id}/clips/{clip_id}")
@@ -1071,6 +1486,11 @@ async def update_clip_captions(
             position_y=position_y,
         )
         return {"clip": updated_clip}
+    except YouTubeGeoRestrictedError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail={"code": "YOUTUBE_GEO_RESTRICTED", "message": str(exc)},
+        ) from None
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except HTTPException:
@@ -1175,6 +1595,11 @@ async def apply_task_settings(
             db=db,
         )
         return {"task": task, "message": "Task settings updated"}
+    except YouTubeGeoRestrictedError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail={"code": "YOUTUBE_GEO_RESTRICTED", "message": str(exc)},
+        ) from None
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except HTTPException:
@@ -1205,7 +1630,7 @@ async def export_clip(
             )
 
         task_service = TaskService(db)
-        await _require_task_reader(request, task_service, db, task_id)
+        task = await _require_task_reader(request, task_service, db, task_id)
         clip = await task_service.clip_repo.get_clip_by_id(db, clip_id)
         if not clip or clip.get("task_id") != task_id:
             raise HTTPException(status_code=404, detail="Clip not found")
@@ -1226,12 +1651,15 @@ async def export_clip(
         )
 
         download_name = f"{Path(clip['filename']).stem}_{preset_name}.mp4"
+        capture_clip_export(request, task, surface="preset", format=preset_name)
         return FileResponse(
             path=str(output_path), media_type="video/mp4", filename=download_name,
             background=BackgroundTask(output_path.unlink, missing_ok=True),
         )
     except HTTPException:
         raise
+    except PoolTimeout:
+        raise pool_busy(request) from None
     except Exception as e:
         logger.error(f"Error exporting clip: {e}")
         raise HTTPException(status_code=500, detail=f"Error exporting clip: {str(e)}")
@@ -1298,7 +1726,7 @@ async def get_performance_metrics(
 async def resume_task(
     task_id: str, request: Request, db: AsyncSession = Depends(get_db)
 ):
-    """Resume a cancelled or errored task by enqueueing a new worker job."""
+    """Retry a cancelled or errored task while preserving completed clips."""
     try:
         task_service = TaskService(db)
         task = await _require_task_owner(request, task_service, db, task_id)
@@ -1310,8 +1738,16 @@ async def resume_task(
             if task.get("status") not in ["cancelled", "error"]:
                 raise HTTPException(
                     status_code=400,
-                    detail="Only cancelled/error/queued tasks can be resumed",
+                    detail="Only cancelled/error/queued tasks can be retried",
                 )
+            # The rollout gate holds for resumes too: switching it off (or
+            # leaving the allowlist) stops a workflow task from running again.
+            spec = workflow_spec_from_task(task, "auto")  # the length never decides the gate
+            if not spec.legacy and not await workflow_allowed_for(
+                db, task["user_id"], spec.workflow, platform=client_platform(request)
+            ):
+                error = workflow_not_available()
+                raise HTTPException(status_code=error.status, detail=error.to_detail())
 
             source_url = task.get("source_url")
             source_type = task.get("source_type")
@@ -1393,12 +1829,12 @@ async def resume_task(
                 except Exception:
                     await task_service.task_repo.update_task_status(
                         db, task_id, task["status"],
-                        progress_message="Could not enqueue resume. Please retry.",
+                        progress_message="Could not queue generation. Please try again.",
                         expected_statuses=["queued", task["status"]],
                     )
                     raise
 
-                return {"message": "Task resumed", "job_id": job_id}
+                return {"message": "Generation retry queued", "job_id": job_id}
     except GenerationAllowanceBusy as e:
         raise HTTPException(status_code=409, detail=str(e), headers={"Retry-After": "1"})
     except BillingLimitExceeded as e:
@@ -1415,8 +1851,8 @@ async def resume_task(
     except HTTPException:
         raise
     except Exception as e:
-        logger.error(f"Error resuming task: {e}")
-        raise HTTPException(status_code=500, detail=f"Error resuming task: {str(e)}")
+        logger.error(f"Error retrying generation: {e}")
+        raise HTTPException(status_code=500, detail=f"Error retrying generation: {str(e)}")
 
 
 @router.get("/dead-letter/list")

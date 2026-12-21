@@ -19,6 +19,8 @@ from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ..social.tiktok import UNAUDITED_PRIVATE_ACCOUNT_ERROR, UNAUDITED_PRIVATE_ACCOUNT_MESSAGE
+
 logger = logging.getLogger(__name__)
 
 POST_STATUSES = (
@@ -82,6 +84,18 @@ def _iso(value: Any) -> Optional[str]:
     if isinstance(value, datetime):
         return value.isoformat()
     return str(value)
+
+
+def present_post_error(provider: str, message: Optional[str]) -> Optional[str]:
+    # Older privacy-validation failures guessed the app's audit state. Preserve
+    # the actual failure and its history, but do not display that unsupported claim.
+    suffix = " (Unaudited TikTok apps can only post privately until TikTok approves the app.)"
+    if provider == "tiktok" and message and message.startswith("TikTok does not allow '"):
+        return message.removesuffix(suffix)
+    # Posts that failed before the readable message existed stored TikTok's raw code.
+    if provider == "tiktok" and message and UNAUDITED_PRIVATE_ACCOUNT_ERROR in message:
+        return UNAUDITED_PRIVATE_ACCOUNT_MESSAGE
+    return message
 
 
 def _json_value(value: Any) -> Any:
@@ -871,7 +885,7 @@ class SocialRepository:
             "pending_handle": row.pending_handle,
             "external_post_id": row.external_post_id,
             "external_url": row.external_url,
-            "error_message": row.error_message,
+            "error_message": present_post_error(row.provider, row.error_message),
             "attempts": row.attempts,
             "claimed_at": _iso(row.claimed_at),
             "hook_type": row.hook_type,

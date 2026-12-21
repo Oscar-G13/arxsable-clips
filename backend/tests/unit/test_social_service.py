@@ -291,6 +291,19 @@ class FakeProvider(SocialProvider):
         return self.metrics
 
 
+@pytest.fixture(autouse=True)
+def tiktok_flag(monkeypatch):
+    """The ``tiktok_publishing`` flag, on unless a test pauses TikTok. Records each check."""
+    state = {"on": True, "checks": []}
+
+    async def is_enabled(db, key, *, platform, user_id=None):
+        state["checks"].append((key, platform, user_id))
+        return state["on"]
+
+    monkeypatch.setattr(social_module.feature_flags, "is_enabled", is_enabled)
+    return state
+
+
 @pytest.fixture
 def provider(monkeypatch):
     fake = FakeProvider()
@@ -740,6 +753,27 @@ async def test_publish_post_marks_published_with_fallback_url(service, provider)
     assert access_token == "access"
     assert request.public_media_url == f"https://app.example/api/social/media/{post['media_token']}"
     assert request.hashtags == ["x"]
+
+
+@pytest.mark.asyncio
+async def test_publish_post_sends_a_product_event_without_post_text(service, provider, monkeypatch):
+    events = []
+    monkeypatch.setattr(
+        social_module, "capture_event", lambda event, user_id, props: events.append((event, user_id, props))
+    )
+    account = await _connect(service)
+    post = await service.create_post(
+        "user-1", task_id="task-1", clip_id="clip-1", social_account_id=account["id"],
+        title="secret title", caption="secret caption", hashtags=["x"], privacy_level="public",
+        scheduled_for=None,
+    )
+    await service.publish_post(post["id"])
+
+    assert events == [(
+        "social_post_published",
+        "user-1",
+        {"post_id": post["id"], "provider": "youtube", "scheduled": False, "attempts": 1},
+    )]
 
 
 @pytest.mark.asyncio
@@ -1451,3 +1485,125 @@ async def test_performance_context_requires_minimum_posts(service):
     assert "question: 3 posts" in context
     summary = await service.get_performance_summary("user-1")
     assert summary["personalization_active"] is True
+
+
+async def test_tiktok_options_are_account_specific_and_reject_unowned_accounts(service, provider):
+    account = await _connect(service)
+    service.repo.accounts[account['id']]['provider'] = 'tiktok'
+    provider.name = 'tiktok'
+    provider.audited = True
+    provider.supported_privacy_levels = ('public', 'private')
+    calls = []
+    def creator_info(token):
+        calls.append(token)
+        return {'privacy_level_options': ['FOLLOWER_OF_CREATOR', 'MUTUAL_FOLLOW_FRIENDS', 'SELF_ONLY']}
+    provider.query_creator_info = creator_info
+    with pytest.raises(SocialNotFound):
+        await service.publishing_options('other-user', account['id'])
+    assert calls == []
+    provider.audited = True
+    result = await service.publishing_options('user-1', account['id'])
+    assert result == {'privacy_levels': ['private'], 'requires_privacy_selection': True, 'requires_private_account': False}
+    assert len(calls) == 1
+    service.repo.accounts[account['id']]['revoked_at'] = datetime.now(timezone.utc)
+    with pytest.raises(SocialNotFound):
+        await service.publishing_options('user-1', account['id'])
+    assert len(calls) == 1
+
+
+async def test_unaudited_tiktok_offers_only_private_and_flags_the_account_requirement(service, provider):
+    account = await _connect(service)
+    service.repo.accounts[account['id']]['provider'] = 'tiktok'
+    provider.name = 'tiktok'
+    provider.audited = False
+    provider.supported_privacy_levels = ('public', 'private')
+    provider.query_creator_info = lambda token: {'privacy_level_options': ['PUBLIC_TO_EVERYONE', 'SELF_ONLY']}
+    result = await service.publishing_options('user-1', account['id'])
+    assert result == {'privacy_levels': ['private'], 'requires_privacy_selection': True, 'requires_private_account': True}
+    with pytest.raises(SocialValidationError, match='does not currently allow'):
+        await service.create_post('user-1', task_id='task-1', clip_id='clip-1', social_account_id=account['id'], title=None, caption=None, hashtags=[], privacy_level='public', scheduled_for=None)
+    assert service.repo.posts == {}
+
+
+async def test_tiktok_public_is_rejected_before_post_or_job_is_created(service, provider):
+    account = await _connect(service)
+    service.repo.accounts[account['id']]['provider'] = 'tiktok'
+    provider.name = 'tiktok'
+    provider.audited = True
+    provider.supported_privacy_levels = ('public', 'private')
+    provider.query_creator_info = lambda token: {'privacy_level_options': ['SELF_ONLY']}
+    with pytest.raises(SocialValidationError, match='does not currently allow'):
+        await service.create_post('user-1', task_id='task-1', clip_id='clip-1', social_account_id=account['id'], title=None, caption=None, hashtags=[], privacy_level='public', scheduled_for=None)
+    assert service.repo.posts == {}
+    assert service.queue_adapter.jobs == []
+
+
+async def test_tiktok_retry_does_not_queue_a_visibility_the_account_no_longer_allows(service, provider):
+    account = await _connect(service)
+    post = await service.create_post('user-1', task_id='task-1', clip_id='clip-1', social_account_id=account['id'], title=None, caption=None, hashtags=[], privacy_level='public', scheduled_for=None)
+    service.repo.posts[post['id']].update(provider='tiktok', status='failed')
+    service.repo.accounts[account['id']]['provider'] = 'tiktok'
+    provider.name = 'tiktok'
+    provider.audited = True
+    provider.supported_privacy_levels = ('public', 'private')
+    provider.query_creator_info = lambda token: {'privacy_level_options': ['SELF_ONLY']}
+    before_jobs = list(service.queue_adapter.jobs)
+    with pytest.raises(SocialValidationError, match='Open Publish'):
+        await service.retry_post('user-1', post['id'])
+    assert service.repo.posts[post['id']]['status'] == 'failed'
+    assert service.queue_adapter.jobs == before_jobs
+
+
+# ----------------------------------------------------------------------
+# TikTok paused by the tiktok_publishing feature flag
+# ----------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_paused_tiktok_blocks_connecting_options_and_publishing(service, tiktok_flag):
+    account = await _connect(service)
+    service.repo.accounts[account["id"]]["provider"] = "tiktok"
+    tiktok_flag["on"] = False
+    paused = social_module.TIKTOK_PAUSED_MESSAGE
+    with pytest.raises(social_module.SocialProviderUnavailable, match="paused"):
+        await service.start_connection("user-1", "tiktok")
+    with pytest.raises(social_module.SocialProviderUnavailable, match="paused"):
+        await service.complete_connection("user-1", "tiktok", code="good-code", state="old")
+    with pytest.raises(social_module.SocialProviderUnavailable, match="paused"):
+        await service.publishing_options("user-1", account["id"])
+    jobs_before = len(service.queue_adapter.jobs)
+    with pytest.raises(social_module.SocialProviderUnavailable) as exc:
+        await service.create_post("user-1", task_id="task-1", clip_id="clip-1", social_account_id=account["id"],
+                                  title=None, caption=None, hashtags=None, privacy_level="private", scheduled_for=None)
+    assert str(exc.value) == paused
+    assert len(service.queue_adapter.jobs) == jobs_before
+    assert service.repo.states == {}
+
+
+@pytest.mark.asyncio
+async def test_pause_only_affects_tiktok(service, tiktok_flag):
+    tiktok_flag["on"] = False
+    assert await service.provider_paused("tiktok", "user-1") is True
+    assert await service.provider_paused("youtube", "user-1") is False
+    assert (await _connect(service))["provider"] == "youtube"
+    assert all(key == "tiktok_publishing" for key, _, _ in tiktok_flag["checks"])
+
+
+@pytest.mark.asyncio
+async def test_pause_is_checked_for_the_callers_platform(service, tiktok_flag):
+    service.platform = "ios"
+    await service.provider_paused("tiktok", "user-1")
+    assert tiktok_flag["checks"][-1] == ("tiktok_publishing", "ios", "user-1")
+
+
+@pytest.mark.asyncio
+async def test_queued_tiktok_post_fails_readably_while_paused(service, tiktok_flag):
+    account = await _connect(service)
+    post = await service.create_post("user-1", task_id="task-1", clip_id="clip-1", social_account_id=account["id"],
+                                     title=None, caption=None, hashtags=None, privacy_level="private", scheduled_for=None)
+    service.repo.posts[post["id"]]["provider"] = "tiktok"
+    service.repo.accounts[account["id"]]["provider"] = "tiktok"
+    tiktok_flag["on"] = False
+    result = await service.publish_post(post["id"])
+    assert result["status"] == "failed"
+    assert result["error_message"] == social_module.TIKTOK_PAUSED_MESSAGE
+    # The worker has no platform: it asked about both before refusing.
+    assert {platform for _, platform, _ in tiktok_flag["checks"][-2:]} == {"web", "ios"}

@@ -1,16 +1,19 @@
 "use client";
 
+import { removeTaskDrafts } from "@/lib/editor/draft-cache";
 import { CaptionSizeControl } from "@/components/caption-size-control";
 
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useRef } from "react";
 import { useLocale, useTranslations } from "next-intl";
 import { toast } from "sonner";
 import { useTaskProgress } from "@/hooks/use-task-progress";
 import { StatusBadge, ACTIVE_TASK_STATUSES } from "@/components/app/status-badge";
 import { getClipUrl, requestAction, EXPORT_PRESETS } from "@/lib/clip-actions";
 import { clipExportFilePath, pollClipExport, triggerFileDownload } from "@/lib/clip-export";
+import { downloadAllClips } from "@/lib/clip-archive";
 import { trackClipExport } from "@/lib/clip-export-tracking";
-import { useParams, useRouter } from "next/navigation";
+import { useParams, useRouter, useSearchParams } from "next/navigation";
+import { taskPathFromCreate } from "@/lib/task-create";
 import { Button } from "@/components/ui/button";
 import { PageLoading, PageError } from "@/components/app/page-state";
 import { Input } from "@/components/ui/input";
@@ -49,6 +52,8 @@ import {
   ExternalLink,
   Link2Off,
   Loader2,
+  MessageSquareText,
+  MoreHorizontal,
   PauseCircle,
   RotateCcw,
   Settings2,
@@ -57,10 +62,16 @@ import {
   X,
 } from "lucide-react";
 import { Tooltip, TooltipTrigger, TooltipContent } from "@/components/ui/tooltip";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import Link from "next/link";
-import { ClipTile, ClipFocus, ProcessingPanel, EmptyState } from "@/components/app/clip-wall";
+import { ClipTile, ClipFocus, ProcessingPanel, ProcessingSlots, EmptyState, clipProgressFromMessage, sourceTimestamp } from "@/components/app/clip-wall";
+import { orderedParts, seriesPartTotal, SeriesView, unfinishedSeries } from "@/components/app/series-view";
+import { HeroClipView } from "@/components/app/hero-clip-view";
+import { DownloadAllButton } from "@/components/app/download-all-button";
+import { buildRecreateBody, createActionId, isWorkflowErrorCode, WorkflowFailure } from "@/components/app/workflow-failure";
+import { availableWorkflows, useWorkflowsInfo } from "@/components/workflow-picker";
 import { intlLocale } from "@/i18n/config";
-import { timeAgo } from "@/lib/generations";
+import { timeAgoLabel } from "@/lib/generations";
 import { VIDEO_SOURCE_LABELS, VideoSourceIcon, videoSourceKind, type VideoSourceKind } from "@/components/video-source-icon";
 import { cn } from "@/lib/utils";
 import { SAFE_CONTENT_TITLE_CLASS } from "@/lib/typography";
@@ -72,8 +83,20 @@ import {
   type SocialPost,
   type SocialProviderStatus,
 } from "@/lib/social";
+import {
+  defaultSort,
+  expectedOutputs,
+  SCORED,
+  SINGLE_OUTPUT,
+  taskWorkflow,
+  type Workflow,
+  type WorkflowClipFields,
+  type WorkflowNote,
+  type WorkflowPlan,
+  type WorkflowTaskFields,
+} from "@/lib/workflows";
 
-interface Clip {
+interface Clip extends WorkflowClipFields {
   id: string;
   filename: string;
   file_path: string;
@@ -96,7 +119,7 @@ interface Clip {
   hook_title: string | null;
 }
 
-interface TaskDetails {
+interface TaskDetails extends WorkflowTaskFields {
   id: string;
   user_id: string;
   source_id: string;
@@ -107,6 +130,7 @@ interface TaskDetails {
   progress?: number;
   progress_message?: string;
   clips_count: number;
+  source_duration_seconds?: number | null;
   created_at: string;
   updated_at: string;
   font_family?: string | null;
@@ -117,7 +141,32 @@ interface TaskDetails {
   pause_threshold_ms?: number;
   remove_filler_words?: boolean;
   filtered_words?: string[];
+  include_broll?: boolean;
   share_enabled?: boolean;
+  processing_mode?: string | null;
+  output_format?: string | null;
+  clip_length?: string | null;
+  add_subtitles?: boolean | null;
+  error_code?: string | null;
+}
+
+// Params each note needs; a note missing one is not shown rather than shown half-filled.
+const NOTE_PARAMS: Record<string, string[]> = {
+  PART_COUNT_REDUCED: ["requested", "actual"],
+  STORY_ARC_SELECTED: ["start", "end"],
+  CHAPTERS_LEFT_OUT: ["chapters"],
+  TOPIC_THIN: ["count"],
+  TOPIC_BROADENED: ["topic", "interpretation"],
+};
+
+/** Note params ready for ICU: source times in seconds become M:SS. */
+function noteParams(note: WorkflowNote, plan: WorkflowPlan | null, clipCount: number) {
+  const params: Record<string, string | number> = {};
+  for (const [key, value] of Object.entries(note.params ?? {})) {
+    params[key] = (key === "start" || key === "end") && typeof value === "number" ? sourceTimestamp(value) : value;
+  }
+  if (note.code === "TOPIC_THIN" && params.count === undefined) params.count = plan?.topic?.found ?? clipCount;
+  return (NOTE_PARAMS[note.code] ?? []).every((key) => params[key] !== undefined && params[key] !== null) ? params : null;
 }
 
 function sourceLabel(source: VideoSourceKind, uploadLabel: string) {
@@ -141,9 +190,20 @@ export default function TaskPage() {
   const copyText = useCopyText();
   const locale = useLocale();
   const params = useParams();
+  const searchParams = useSearchParams();
+  const alreadyProcessing = searchParams.get("already") === "1";
   const router = useRouter();
   const { data: session } = useSession();
   const [task, setTask] = useState<TaskDetails | null>(null);
+  const failureCode = task?.status === "error" && isWorkflowErrorCode(task.error_code) ? task.error_code : null;
+  // Source failures a retry can't fix get their own explanation.
+  const failedBody = task?.error_code === "youtube_age_restricted"
+    ? t("failedBodyAgeRestricted")
+    : task?.error_code === "youtube_geo_restricted"
+      ? t("failedBodyGeoRestricted")
+      : t("failedBody");
+  // Next steps on the failure screen stay inside what this user may make.
+  const workflowsInfo = useWorkflowsInfo(Boolean(failureCode));
   const [clips, setClips] = useState<Clip[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -169,6 +229,14 @@ export default function TaskPage() {
   const [projectCutLongPauses, setProjectCutLongPauses] = useState(false);
   const [projectPauseThresholdMs, setProjectPauseThresholdMs] = useState("1200");
   const [projectRemoveFillerWords, setProjectRemoveFillerWords] = useState(false);
+  const [projectIncludeBroll, setProjectIncludeBroll] = useState(false);
+  const [brollAvailable, setBrollAvailable] = useState(false);
+  useEffect(() => {
+    fetch("/api/broll/status")
+      .then((response) => (response.ok ? response.json() : null))
+      .then((data) => setBrollAvailable(data?.configured === true))
+      .catch(() => setBrollAvailable(false));
+  }, []);
   const [projectFilteredWords, setProjectFilteredWords] = useState("");
   const [isApplyingSettings, setIsApplyingSettings] = useState(false);
   const [settingsSheetOpen, setSettingsSheetOpen] = useState(false);
@@ -182,7 +250,10 @@ export default function TaskPage() {
   const [billingSummary] = useBillingSummary(Boolean(session?.user?.id));
   const [upgradeReason, setUpgradeReason] = useState<UpgradeReason | null>(null);
   const [sortBy, setSortBy] = useState<"score" | "timeline">("score");
+  // The first load picks the workflow's default order; after that the user's choice stays.
+  const sortChosen = useRef(false);
   const [focusIndex, setFocusIndex] = useState<number | null>(null);
+  const [isDownloadingAll, setIsDownloadingAll] = useState(false);
 
   const taskApiUrl = "/api/tasks";
 
@@ -276,39 +347,43 @@ export default function TaskPage() {
         setProjectCutLongPauses(Boolean(taskData.cut_long_pauses));
         setProjectPauseThresholdMs(String(taskData.pause_threshold_ms || 1200));
         setProjectRemoveFillerWords(Boolean(taskData.remove_filler_words));
+        setProjectIncludeBroll(Boolean(taskData.include_broll));
         setProjectFilteredWords((taskData.filtered_words || []).join(", "));
-
+        if (!sortChosen.current) {
+          sortChosen.current = true;
+          setSortBy(defaultSort(taskWorkflow(taskData)));
+        }
         }
 
-        // Fetch clips if task is completed or processing (incremental clips)
-        if (taskData.status !== "queued") {
-          const clipsResponse = await fetch(`${taskApiUrl}/${params.id}/clips`, {
-            cache: "no-store",
-          });
+        // Queued retries can already have completed clips, including after reload.
+        const clipsResponse = await fetch(`${taskApiUrl}/${params.id}/clips`, {
+          cache: "no-store",
+        });
 
-          if (!clipsResponse.ok) {
-            throw new Error(await buildSupportError(clipsResponse, t("errors.fetchClips", { status: clipsResponse.status })));
+        if (!clipsResponse.ok) {
+          throw new Error(await buildSupportError(clipsResponse, t("errors.fetchClips", { status: clipsResponse.status })));
+        }
+
+        const clipsData = await clipsResponse.json();
+        const nextClips = clipsData.clips || [];
+        setClips((prev) => {
+          // Once the task stops, the server's list is the truth: a failed series,
+          // recap or trailer has had its clips deleted (and its minutes refunded).
+          if (taskData.status !== "processing") {
+            return nextClips;
           }
 
-          const clipsData = await clipsResponse.json();
-          const nextClips = clipsData.clips || [];
-          setClips((prev) => {
-            if (taskData.status === "completed") {
-              return nextClips;
-            }
-
-            const merged = new Map<string, Clip>();
-            for (const clip of prev) {
-              merged.set(clip.id, clip);
-            }
-            for (const clip of nextClips) {
-              merged.set(clip.id, clip);
-            }
-            return Array.from(merged.values()).sort(
-              (a, b) => (a.clip_order ?? 0) - (b.clip_order ?? 0),
-            );
-          });
-        }
+          const merged = new Map<string, Clip>();
+          for (const clip of prev) {
+            merged.set(clip.id, clip);
+          }
+          for (const clip of nextClips) {
+            merged.set(clip.id, clip);
+          }
+          return Array.from(merged.values()).sort(
+            (a, b) => (a.clip_order ?? 0) - (b.clip_order ?? 0),
+          );
+        });
 
         setTask(taskData);
         return true;
@@ -439,6 +514,7 @@ export default function TaskPage() {
       });
 
       if (response.ok) {
+        removeTaskDrafts(String(params.id));
         router.push("/list");
       } else {
         toast.error(await buildSupportError(response, t("errors.deleteTask")));
@@ -461,6 +537,7 @@ export default function TaskPage() {
       });
 
       if (response.ok) {
+        removeTaskDrafts(String(params.id), clipId);
         setClips(clips.filter((clip) => clip.id !== clipId));
         setDeletingClipId(null);
       } else {
@@ -497,6 +574,8 @@ export default function TaskPage() {
           cut_long_pauses: projectCutLongPauses,
           pause_threshold_ms: safePauseThreshold,
           remove_filler_words: projectRemoveFillerWords,
+          // Omitted when B-roll isn't offered, so the task keeps its setting.
+          ...(brollAvailable ? { include_broll: projectIncludeBroll } : {}),
           filtered_words: normalizedFilteredWords,
           apply_to_existing: true,
         }),
@@ -566,19 +645,83 @@ export default function TaskPage() {
     void trackClipExport({ userId: session.user.id, surface: "task", format: exportPreset });
   };
 
+  const downloadOriginal = (clip: Clip) => {
+    const link = document.createElement("a");
+    const url = getClipUrl(clip.video_url, clip.filename);
+    link.href = `${url}${url.includes("?") ? "&" : "?"}download=true`;
+    link.download = clip.filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    if (session?.user?.id) void trackClipExport({ userId: session.user.id, surface: "task", format: "original" });
+  };
+
   const handleDownloadClip = (clip: Clip) => {
     if (exportPreset === "original") {
-      const link = document.createElement("a");
-      const url = getClipUrl(clip.video_url, clip.filename);
-      link.href = `${url}${url.includes("?") ? "&" : "?"}download=true`;
-      link.download = clip.filename;
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
-      if (session?.user?.id) void trackClipExport({ userId: session.user.id, surface: "task", format: "original" });
+      downloadOriginal(clip);
       return;
     }
     void runAction(clip.id, () => handleExportClip(clip.id, clip.filename));
+  };
+
+  const handleDownloadAll = async () => {
+    if (!task?.id || isDownloadingAll) return;
+
+    setIsDownloadingAll(true);
+    try {
+      await downloadAllClips({
+        taskApiUrl,
+        taskId: task.id,
+        readError: (response) => buildSupportError(response, t("errors.downloadAll")),
+        fallbackMessage: t("errors.downloadAll"),
+      });
+      if (session?.user?.id) void trackClipExport({ userId: session.user.id, surface: "task", format: "zip" });
+    } catch (downloadError) {
+      toast.error(downloadError instanceof Error ? downloadError.message : t("errors.downloadAll"));
+    } finally {
+      setIsDownloadingAll(false);
+    }
+  };
+
+  const handleResume = () => {
+    if (!task) return;
+    void runAction("retry", async () => {
+      try {
+        await requestAction(`${taskApiUrl}/${task.id}/resume`, "POST");
+      } catch (err) {
+        const reason = err instanceof ApiRequestError ? upgradeReasonForError(err.code, err.detail, undefined) : null;
+        if (!reason) throw err;
+        setUpgradeReason(reason);
+        return;
+      }
+      // Finished clips stay and the worker renders only what's missing.
+      await fetchTaskStatus();
+      toast.success(t("toasts.retryQueued"));
+    });
+  };
+
+  // A new generation from the same source and settings (failure next steps).
+  const handleStartWorkflow = (workflow: Workflow, topic?: string) => {
+    if (!task?.source_url) return;
+    void runAction(createActionId(workflow, topic), async () => {
+      const response = await fetch("/api/tasks/create", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(buildRecreateBody(task, { workflow, topic }, workflowsInfo?.workflows.find((entry) => entry.id === workflow)?.customizable !== false && workflowsInfo?.enabled !== false)),
+      });
+      if (!response.ok) {
+        const info = await parseApiError(response, t("errors.createTask"));
+        const reason = upgradeReasonForError(info.code, info.detail, undefined);
+        if (reason) {
+          setUpgradeReason(reason);
+          return;
+        }
+        throw new Error(formatSupportMessage(info));
+      }
+      const created = (await response.json()) as { task_id?: string; duplicate?: boolean; code?: string };
+      if (!created.task_id) throw new Error(t("errors.createTask"));
+      window.location.href = taskPathFromCreate(created);
+    });
   };
 
   const handleCopyShareLink = async () => {
@@ -637,13 +780,65 @@ export default function TaskPage() {
 
   const readOnly = Boolean(session?.user?.id && task?.user_id && session.user.id !== task.user_id);
   const sourceVideoUrl = task ? originalVideoUrl(task) : null;
+  const hasClips = task?.status === "completed" && clips.length > 0;
   const isActive = task?.status === "processing" || task?.status === "queued";
-  const sortedClips = sortBy === "score"
-    ? [...clips].sort((a, b) => (b.virality_score ?? 0) - (a.virality_score ?? 0) || a.clip_order - b.clip_order)
-    : clips;
+  const workflow = taskWorkflow(task);
+  const plan = task?.workflow_plan ?? null;
+  const isSeries = workflow === "series";
+  // Series keep story order and recaps/trailers are one video, so only highlights and topic clips sort.
+  const sortable = !isSeries && !SINGLE_OUTPUT.has(workflow);
+  const sortedClips = isSeries
+    ? orderedParts(clips)
+    : sortable && sortBy === "score"
+      ? [...clips].sort((a, b) => (b.virality_score ?? 0) - (a.virality_score ?? 0) || a.clip_order - b.clip_order)
+      : clips;
   const focusedClip = focusIndex !== null ? sortedClips[focusIndex] : null;
-  const bestScore = clips.reduce((best, clip) => Math.max(best, clip.virality_score || 0), 0);
+  const bestScore = SCORED.has(workflow) ? clips.reduce((best, clip) => Math.max(best, clip.virality_score || 0), 0) : 0;
   const totalSeconds = clips.reduce((sum, clip) => sum + (clip.duration || 0), 0);
+  const partTotal = isSeries ? seriesPartTotal(plan, clips) : undefined;
+  // A split recap or trailer is no longer one video; show its pieces as a grid.
+  const heroClip = SINGLE_OUTPUT.has(workflow) && clips.length === 1 ? clips[0] : null;
+  const seriesIncomplete = isSeries && unfinishedSeries(task?.status, plan, clips) !== null;
+  const topicName = plan?.topic?.query || task?.workflow_options?.topic || plan?.title || "";
+  const instructions = task?.workflow_options?.instructions?.trim();
+  const expectedTotal = task
+    ? (isSeries && plan?.parts?.length) || expectedOutputs(workflow, task.source_duration_seconds, task.workflow_options?.part_count)
+    : 0;
+  const workflowBadge = workflow === "highlights" ? null
+    : workflow === "series"
+      ? (partTotal || task?.workflow_options?.part_count
+        ? t("workflowBadge.series", { count: partTotal || task?.workflow_options?.part_count || 0 })
+        : t("workflowBadge.seriesPending"))
+      : workflow === "topic" ? t("workflowBadge.topic", { topic: topicName }) : t(`workflowBadge.${workflow}`);
+  const planNotes = (plan?.notes ?? []).flatMap((note) => {
+    // The topic header already says when coverage is thin.
+    if (note.code === "TOPIC_THIN" || !t.has(`workflowNotes.${note.code}`)) return [];
+    const values = noteParams(note, plan, clips.length);
+    return values ? [{ code: note.code, text: t(`workflowNotes.${note.code}`, values) }] : [];
+  });
+
+  const formatSelect = (
+    <div className="flex items-center gap-2 text-xs text-muted-foreground">
+      <span className="hidden sm:inline">{t("downloadAs")}</span>
+      <Select value={exportPreset} onValueChange={setExportPreset}>
+        <SelectTrigger size="sm" aria-label={t("downloadFormat")} className="h-8 min-w-[112px] bg-background"><SelectValue /></SelectTrigger>
+        <SelectContent align="end">
+          <SelectItem value="original">{t("original")}</SelectItem>
+          {EXPORT_PRESETS.map((preset) => <SelectItem key={preset.id} value={preset.id}>{preset.label}</SelectItem>)}
+        </SelectContent>
+      </Select>
+    </div>
+  );
+
+  const publishButton = (clip: Clip) => task?.status === "completed" ? (
+    <ClipPublishButton
+      taskId={task.id}
+      clip={clip}
+      connections={socialConnections}
+      providers={socialProviders}
+      onChanged={loadSocialPosts}
+    />
+  ) : null;
 
   const renderTile = (clip: Clip, index: number) => (
     <ClipTile
@@ -652,6 +847,7 @@ export default function TaskPage() {
       taskId={task?.id ?? String(params.id)}
       busy={pendingAction === clip.id}
       best={bestScore > 0 && clip.virality_score === bestScore}
+      partTotal={partTotal}
       onOpen={() => setFocusIndex(index)}
       onDownload={() => handleDownloadClip(clip)}
       onDelete={readOnly ? undefined : () => setDeletingClipId(clip.id)}
@@ -666,15 +862,15 @@ export default function TaskPage() {
       </Link>
 
       {task && (
-        <header className="mt-3 flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
-          <div className="min-w-0 flex-1">
+        <header className="mt-3 flex flex-wrap items-start justify-between gap-x-6 gap-y-4">
+          <div className="min-w-0 flex-[1_1_32rem]">
             {isEditing ? (
               <form className="flex items-center gap-2" onSubmit={(e) => { e.preventDefault(); void handleEditTitle(); }}>
                 <Input
                   value={editedTitle}
                   onChange={(e) => setEditedTitle(e.target.value)}
                   onKeyDown={(e) => { if (e.key === "Escape") { setIsEditing(false); setEditedTitle(task.source_title); } }}
-                  className="h-auto py-1 font-sans text-2xl font-bold leading-[1.25] md:text-3xl"
+                  className="h-auto py-1 font-sans text-xl font-bold leading-[1.25] md:text-2xl"
                   aria-label={t("titleLabel")}
                   autoFocus
                 />
@@ -683,7 +879,12 @@ export default function TaskPage() {
               </form>
             ) : (
               <div className="group flex items-start gap-2">
-                <h1 className={cn("text-2xl font-bold tracking-tight md:text-3xl", SAFE_CONTENT_TITLE_CLASS)}>{task.source_title}</h1>
+                <div className="min-w-0">
+                  <h1 className={cn("text-xl font-bold tracking-tight md:text-2xl", SAFE_CONTENT_TITLE_CLASS, isActive && "title-sheen")}>{task.source_title}</h1>
+                  {plan?.title && workflow !== "topic" && workflow !== "highlights" && (
+                    <p className="mt-0.5 text-sm text-muted-foreground">{plan.title}</p>
+                  )}
+                </div>
                 {!readOnly && (
                   <Button size="icon-sm" variant="ghost" aria-label={t("editTitle")} className="mt-0.5 shrink-0 text-muted-foreground opacity-100 md:opacity-0 md:group-hover:opacity-100 md:focus-visible:opacity-100"
                     onClick={() => { setIsEditing(true); setEditedTitle(task.source_title); }}>
@@ -693,30 +894,53 @@ export default function TaskPage() {
               </div>
             )}
             <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-2 text-sm text-muted-foreground">
-              <StatusBadge status={task.status} />
-              <span className="flex items-center gap-1.5"><VideoSourceIcon source={videoSourceKind(task.source_type)} className="size-3.5" aria-hidden />{sourceLabel(videoSourceKind(task.source_type), tLibrary("card.upload"))}</span>
+              {!isActive && <StatusBadge status={task.status} />}
+              {workflowBadge && (
+                <span className="max-w-full truncate rounded-full border bg-background px-2.5 py-0.5 text-xs font-medium text-foreground">{workflowBadge}</span>
+              )}
+              {sourceVideoUrl ? (
+                <a href={sourceVideoUrl} target="_blank" rel="noopener noreferrer" title={t("originalVideo")} className="flex items-center gap-1.5 hover:text-foreground">
+                  <VideoSourceIcon source={videoSourceKind(task.source_type)} className="size-3.5" aria-hidden />{sourceLabel(videoSourceKind(task.source_type), tLibrary("card.upload"))}<ExternalLink className="size-3" aria-hidden />
+                </a>
+              ) : (
+                <span className="flex items-center gap-1.5"><VideoSourceIcon source={videoSourceKind(task.source_type)} className="size-3.5" aria-hidden />{sourceLabel(videoSourceKind(task.source_type), tLibrary("card.upload"))}</span>
+              )}
               <Tooltip>
                 <TooltipTrigger asChild>
-                  <span className="flex cursor-default items-center gap-1.5"><Clock className="size-3.5" />{timeAgo(task.created_at, locale)}</span>
+                  <span className="flex cursor-default items-center gap-1.5"><Clock className="size-3.5" />{timeAgoLabel(task.created_at, locale)}</span>
                 </TooltipTrigger>
                 <TooltipContent>
                   {new Date(task.created_at).toLocaleString(intlLocale(locale), { year: "numeric", month: "long", day: "numeric", hour: "2-digit", minute: "2-digit", timeZoneName: "short" })}
                 </TooltipContent>
               </Tooltip>
-              {clips.length > 0 && <span className="tabular-nums">{t("clipsTotal", { count: clips.length, duration: formatDuration(totalSeconds) })}</span>}
+              {isActive && task.source_duration_seconds ? <span className="tabular-nums">{t("sourceLength", { duration: formatDuration(task.source_duration_seconds) })}</span> : null}
+              {clips.length > 0 && (
+                <span className="tabular-nums">
+                  {/* Series, recaps and trailers already name their output in the badge. */}
+                  {workflow === "highlights" || workflow === "topic"
+                    ? t("clipsTotal", { count: clips.length, duration: formatDuration(totalSeconds) })
+                    : t("outputLength", { duration: formatDuration(totalSeconds) })}
+                </span>
+              )}
+              {instructions && (
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <button type="button" className="flex items-center gap-1.5 hover:text-foreground"><MessageSquareText className="size-3.5" />{t("instructionsUsed")}</button>
+                  </TooltipTrigger>
+                  <TooltipContent className="max-w-sm whitespace-pre-line text-left">{instructions}</TooltipContent>
+                </Tooltip>
+              )}
               {readOnly && <span>{t("readOnly")}</span>}
             </div>
+            {planNotes.length > 0 && (
+              <ul className="mt-2 space-y-0.5 text-xs text-muted-foreground">
+                {planNotes.map((note) => <li key={note.code}>{note.text}</li>)}
+              </ul>
+            )}
           </div>
 
           {!readOnly && (
-          <div className="flex flex-wrap items-center gap-2">
-            {sourceVideoUrl && (
-              <Button size="sm" variant="outline" asChild>
-                <a href={sourceVideoUrl} target="_blank" rel="noopener noreferrer">
-                  <ExternalLink className="size-4" />{t("originalVideo")}
-                </a>
-              </Button>
-            )}
+          <div className="flex shrink-0 items-center gap-2">
             {isActive && (
               <Button size="sm" variant="outline" disabled={pendingAction !== null}
                 onClick={() => void runAction("cancel", async () => {
@@ -727,106 +951,157 @@ export default function TaskPage() {
                 {t("cancel")}
               </Button>
             )}
-            {(task.status === "cancelled" || task.status === "error") && (
-              <Button size="sm" disabled={pendingAction !== null}
-                onClick={() => void runAction("resume", async () => {
-                  try {
-                    await requestAction(`${taskApiUrl}/${task.id}/resume`, "POST");
-                  } catch (err) {
-                    const reason = err instanceof ApiRequestError ? upgradeReasonForError(err.code, err.detail, undefined) : null;
-                    if (!reason) throw err;
-                    setUpgradeReason(reason);
-                    return;
-                  }
-                  await fetchTaskStatus();
-                  toast.success(t("toasts.resumed"));
-                })}>
-                <RotateCcw className="size-4" />{t("resume")}
+            {/* Workflow failures and an unfinished series offer their own next step in the body. */}
+            {((task.status === "cancelled" && !seriesIncomplete) || (task.status === "error" && !failureCode)) && (
+              <Button size="sm" disabled={pendingAction !== null} onClick={handleResume}>
+                <RotateCcw className="size-4" />{t("retryGeneration")}
               </Button>
             )}
-            {task.status === "completed" && clips.length > 0 && (
+            {hasClips && (
               <>
-                <Button size="sm" variant="outline" onClick={() => setSettingsSheetOpen(true)}>
-                  <Settings2 className="size-4" /><span className="hidden sm:inline">{t("restyle")}</span>
+                <Button size="sm" variant="outline" onClick={handleCopyShareLink} disabled={shareState === "copying"} aria-live="polite">
+                  {shareState === "copied" ? <Check className="size-4" /> : <Share2 className="size-4" />}
+                  <span className="max-sm:sr-only">{shareState === "copying" ? t("creatingLink") : shareState === "copied" ? t("linkCopied") : t("copyShare")}</span>
                 </Button>
-                <div className="inline-flex items-center rounded-md border shadow-xs">
-                  <Button size="sm" variant="ghost" className="rounded-r-none" onClick={handleCopyShareLink} disabled={shareState === "copying"} aria-live="polite">
-                    {shareState === "copied" ? <Check className="size-4" /> : <Share2 className="size-4" />}
-                    <span className="max-sm:sr-only">{shareState === "copying" ? t("creatingLink") : shareState === "copied" ? t("linkCopied") : t("copyShare")}</span>
-                  </Button>
-                  {task.share_enabled && (
-                    <Tooltip>
-                      <TooltipTrigger asChild>
-                        <Button size="icon-sm" variant="ghost" className="rounded-l-none border-l" onClick={handleRevokeShareLink} disabled={isRevokingShare} aria-label={isRevokingShare ? t("disabling") : t("disableShare")}>
-                          <Link2Off className="size-4" />
-                        </Button>
-                      </TooltipTrigger>
-                      <TooltipContent>{t("disableShare")}</TooltipContent>
-                    </Tooltip>
-                  )}
-                </div>
                 <Button size="sm" asChild>
                   <Link href={`/tasks/${task.id}/edit`}><Clapperboard className="size-4" />{t("openEditor")}</Link>
                 </Button>
               </>
             )}
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <Button size="icon-sm" variant="ghost" aria-label={t("deleteGeneration")} className="text-muted-foreground hover:bg-red-50 hover:text-red-600" onClick={() => setShowDeleteDialog(true)}>
-                  <Trash2 className="size-4" />
+            <DropdownMenu modal={false}>
+              <DropdownMenuTrigger asChild>
+                <Button size="icon-sm" variant="ghost" aria-label={t("moreActions")}>
+                  <MoreHorizontal className="size-4" />
                 </Button>
-              </TooltipTrigger>
-              <TooltipContent>{t("deleteGeneration")}</TooltipContent>
-            </Tooltip>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end">
+                {hasClips && (
+                  <>
+                    <DropdownMenuItem onSelect={() => setSettingsSheetOpen(true)}>
+                      <Settings2 />{t("restyle")}
+                    </DropdownMenuItem>
+                    {task.share_enabled && (
+                      <DropdownMenuItem onSelect={() => void handleRevokeShareLink()} disabled={isRevokingShare}>
+                        <Link2Off />{isRevokingShare ? t("disabling") : t("disableShare")}
+                      </DropdownMenuItem>
+                    )}
+                    <DropdownMenuSeparator />
+                  </>
+                )}
+                <DropdownMenuItem variant="destructive" onSelect={() => setShowDeleteDialog(true)}>
+                  <Trash2 />{t("deleteGeneration")}
+                </DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
           </div>
           )}
         </header>
       )}
 
       <div className="mt-8">
+        {alreadyProcessing && task && (task.status === "queued" || task.status === "processing") && (
+          <p role="status" className="mb-4 text-sm text-muted-foreground">{t("alreadyProcessing")}</p>
+        )}
         {reconnecting && <p role="status" className="mb-4 text-sm text-muted-foreground">{readOnly ? t("reconnectingOther") : t("reconnectingOwn")}</p>}
 
         {isActive && task ? (
           <div className="space-y-8">
-            <ProcessingPanel status={task.status} progress={progress} message={progressMessage} readyCount={clips.length} />
-            {clips.length > 0 && (
-              <div className="grid grid-cols-2 gap-x-4 gap-y-6 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5">
-                {sortedClips.map(renderTile)}
-              </div>
-            )}
+            <ProcessingPanel status={task.status} progress={progress} message={progressMessage} workflow={workflow}
+              phaseSince={Date.parse(task.updated_at)} sourceSeconds={task.source_duration_seconds}
+              upload={videoSourceKind(task.source_type) === "upload"} outputs={Math.max(clips.length, expectedTotal)} />
+            <ProcessingSlots status={task.status} progress={progress} message={progressMessage}
+              className={SINGLE_OUTPUT.has(workflow) ? "mx-auto max-w-[16rem] grid-cols-1 sm:grid-cols-1 lg:grid-cols-1 xl:grid-cols-1" : undefined}
+              total={clipProgressFromMessage(progressMessage)?.total ?? Math.max(clips.length, expectedTotal)}>
+              {sortedClips.map(renderTile)}
+            </ProcessingSlots>
           </div>
         ) : !task ? (
           <div className="flex min-h-[50vh] items-center justify-center"><Loader2 className="size-5 animate-spin text-muted-foreground" /></div>
         ) : task.status === "cancelled" && clips.length === 0 ? (
           <EmptyState icon={<PauseCircle className="size-7" />} title={t("cancelledTitle")} body={t("cancelledBody")} />
-        ) : task.status === "error" ? (
-          <EmptyState tone="error" icon={<AlertCircle className="size-7" />} title={t("failedTitle")} body={t("failedBody")}>
+        ) : failureCode ? (
+          <WorkflowFailure
+            code={failureCode}
+            workflow={workflow}
+            plan={plan}
+            topic={task.workflow_options?.topic}
+            sourceSeconds={task.source_duration_seconds}
+            canCreate={Boolean(task.source_url)}
+            offered={workflowsInfo ? availableWorkflows(workflowsInfo) : null}
+            readOnly={readOnly}
+            pendingAction={pendingAction}
+            onCreate={handleStartWorkflow}
+            onResume={handleResume}
+          />
+        ) : task.status === "error" && clips.length === 0 ? (
+          <EmptyState tone="error" icon={<AlertCircle className="size-7" />} title={t("failedTitle")} body={failedBody}>
             <Button asChild variant="outline"><Link href="/dashboard"><ArrowLeft className="size-4" />{t("backHome")}</Link></Button>
           </EmptyState>
         ) : clips.length === 0 ? (
           <EmptyState icon={<AlertCircle className="size-7" />} title={t("noClipsTitle")} body={t("noClipsBody")}>
             <Button asChild><Link href="/dashboard"><ArrowLeft className="size-4" />{t("tryAnother")}</Link></Button>
           </EmptyState>
+        ) : isSeries ? (
+          <SeriesView
+            clips={sortedClips}
+            plan={plan}
+            taskId={task.id}
+            status={task.status}
+            editable={task.status === "completed" && !readOnly}
+            busyId={pendingAction}
+            downloadingAll={isDownloadingAll}
+            toolbar={formatSelect}
+            onOpen={(clip) => setFocusIndex(sortedClips.findIndex((item) => item.id === clip.id))}
+            onDownload={handleDownloadClip}
+            onDownloadAll={() => void handleDownloadAll()}
+            onResume={readOnly ? undefined : handleResume}
+            resumeDisabled={pendingAction !== null}
+            renderActions={publishButton}
+          />
+        ) : heroClip && SINGLE_OUTPUT.has(workflow) ? (
+          <>
+            <div className="mb-5 flex justify-end">{formatSelect}</div>
+            <HeroClipView
+              workflow={workflow as "recap" | "trailer"}
+              clip={heroClip}
+              plan={plan}
+              taskId={task.id}
+              editable={task.status === "completed" && !readOnly}
+              busy={pendingAction === heroClip.id}
+              onDownload={() => handleDownloadClip(heroClip)}
+              actions={publishButton(heroClip)}
+            />
+          </>
         ) : (
           <>
-            <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
-              <div className="inline-flex rounded-lg border bg-background p-0.5" role="tablist" aria-label={t("sortLabel")}>
-                {(["score", "timeline"] as const).map((value) => (
-                  <button key={value} type="button" role="tab" aria-selected={sortBy === value} onClick={() => setSortBy(value)}
-                    className={cn("h-7 rounded-md px-3 text-xs font-medium transition-colors", sortBy === value ? "bg-foreground text-background" : "text-muted-foreground hover:text-foreground")}>
-                    {t(`sort.${value}`)}
-                  </button>
-                ))}
+            {task.status === "error" && (
+              <div role="status" className="mb-6 rounded-lg border border-destructive/20 bg-destructive/5 p-4">
+                <p className="font-medium">{t("failedTitle")}</p>
+                <p className="mt-1 text-sm text-muted-foreground">{failedBody}</p>
               </div>
-              <div className="flex items-center gap-2 text-xs text-muted-foreground">
-                <span className="hidden sm:inline">{t("downloadAs")}</span>
-                <Select value={exportPreset} onValueChange={setExportPreset}>
-                  <SelectTrigger size="sm" aria-label={t("downloadFormat")} className="h-8 min-w-[112px] bg-background"><SelectValue /></SelectTrigger>
-                  <SelectContent align="end">
-                    <SelectItem value="original">{t("original")}</SelectItem>
-                    {EXPORT_PRESETS.map((preset) => <SelectItem key={preset.id} value={preset.id}>{preset.label}</SelectItem>)}
-                  </SelectContent>
-                </Select>
+            )}
+                        {workflow === "topic" && topicName && (
+              <div className="mb-5">
+                <h2 className="text-base font-semibold">{t("topicHeader", { topic: topicName, count: clips.length })}</h2>
+                {plan?.topic?.coverage === "thin" && (
+                  <p className="mt-0.5 text-xs text-muted-foreground">{t("workflowNotes.TOPIC_THIN", { count: plan.topic.found ?? clips.length })}</p>
+                )}
+              </div>
+            )}
+            <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
+              {sortable ? (
+                <div className="inline-flex rounded-lg border bg-background p-0.5" role="tablist" aria-label={t("sortLabel")}>
+                  {(["score", "timeline"] as const).map((value) => (
+                    <button key={value} type="button" role="tab" aria-selected={sortBy === value} onClick={() => setSortBy(value)}
+                      className={cn("h-7 rounded-md px-3 text-xs font-medium transition-colors", sortBy === value ? "bg-foreground text-background" : "text-muted-foreground hover:text-foreground")}>
+                      {t(`sort.${value}`)}
+                    </button>
+                  ))}
+                </div>
+              ) : <span />}
+              <div className="flex items-center gap-2">
+                <DownloadAllButton label={t("downloadAll")} hint={t("downloadAllHint")} busy={isDownloadingAll} onClick={() => void handleDownloadAll()} />
+                {formatSelect}
               </div>
             </div>
             <div className="grid grid-cols-2 gap-x-4 gap-y-7 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5">
@@ -848,15 +1123,7 @@ export default function TaskPage() {
         onDownload={() => focusedClip && handleDownloadClip(focusedClip)}
         onDelete={readOnly ? undefined : () => { if (focusedClip) { setDeletingClipId(focusedClip.id); setFocusIndex(null); } }}
         hookTypeLabel={getHookTypeLabel}
-        actions={focusedClip && task?.status === "completed" ? (
-          <ClipPublishButton
-            taskId={task.id}
-            clip={focusedClip}
-            connections={socialConnections}
-            providers={socialProviders}
-            onChanged={loadSocialPosts}
-          />
-        ) : null}
+        actions={focusedClip ? publishButton(focusedClip) : null}
       >
         {focusedClip && (
           <ClipPostList
@@ -874,7 +1141,7 @@ export default function TaskPage() {
           </SheetHeader>
             <div className="space-y-5 px-4">
               <div className="space-y-1.5">
-                <label className="text-xs font-medium text-gray-500">{t("font")}</label>
+                <label className="text-xs font-medium text-muted-foreground">{t("font")}</label>
                 <Select
                   value={projectFontFamily ?? FONT_TEMPLATE_DEFAULT_VALUE}
                   onValueChange={(value) =>
@@ -902,8 +1169,8 @@ export default function TaskPage() {
 
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between">
-                  <label className="text-xs font-medium text-gray-500">{t("color")}</label>
-                  <label className="flex items-center gap-1.5 text-xs text-gray-500 cursor-pointer">
+                  <label className="text-xs font-medium text-muted-foreground">{t("color")}</label>
+                  <label className="flex items-center gap-1.5 text-xs text-muted-foreground cursor-pointer">
                     <input
                       type="checkbox"
                       checked={projectFontColor === null}
@@ -919,7 +1186,7 @@ export default function TaskPage() {
                     value={projectFontColor ?? "#FFFFFF"}
                     onChange={(e) => setProjectFontColor(e.target.value)}
                     disabled={projectFontColor === null}
-                    className="h-9 w-9 rounded border border-gray-300 cursor-pointer disabled:cursor-not-allowed"
+                    className="h-9 w-9 rounded border border-input cursor-pointer disabled:cursor-not-allowed"
                   />
                   <Input
                     value={projectFontColor ?? ""}
@@ -931,7 +1198,7 @@ export default function TaskPage() {
               </div>
 
               <div className="space-y-1.5">
-                <label className="text-xs font-medium text-gray-500">{t("captionTemplate")}</label>
+                <label className="text-xs font-medium text-muted-foreground">{t("captionTemplate")}</label>
                 <Select value={projectCaptionTemplate} onValueChange={setProjectCaptionTemplate}>
                   <SelectTrigger>
                     <SelectValue>
@@ -943,7 +1210,7 @@ export default function TaskPage() {
                       <SelectItem key={template.id} value={template.id}>
                         <div>
                           <div className="font-medium">{template.name}</div>
-                          <div className="text-xs text-gray-500">{template.description}</div>
+                          <div className="text-xs text-muted-foreground">{template.description}</div>
                         </div>
                       </SelectItem>
                     ))}
@@ -952,13 +1219,30 @@ export default function TaskPage() {
                 </Select>
               </div>
 
-              <div className="rounded-lg border bg-gray-50 p-3 space-y-3">
+              {brollAvailable && (
+                <div className="rounded-lg border bg-muted p-3 space-y-2">
+                  <label className="flex items-start gap-2 text-sm text-foreground/80">
+                    <input
+                      type="checkbox"
+                      checked={projectIncludeBroll}
+                      onChange={(e) => setProjectIncludeBroll(e.target.checked)}
+                      className="mt-0.5 rounded"
+                    />
+                    <span>
+                      <span className="block font-medium text-foreground">{t("brollTitle")}</span>
+                      <span className="block text-xs text-muted-foreground">{t("brollBody")}</span>
+                    </span>
+                  </label>
+                </div>
+              )}
+
+              <div className="rounded-lg border bg-muted p-3 space-y-3">
                 <div>
-                  <div className="text-sm font-medium text-gray-900">{t("cleanupTitle")}</div>
-                  <div className="text-xs text-gray-500">{t("cleanupBody")}</div>
+                  <div className="text-sm font-medium text-foreground">{t("cleanupTitle")}</div>
+                  <div className="text-xs text-muted-foreground">{t("cleanupBody")}</div>
                 </div>
 
-                <label className="flex items-center gap-2 text-sm text-gray-700">
+                <label className="flex items-center gap-2 text-sm text-foreground/80">
                   <input
                     type="checkbox"
                     checked={projectCutLongPauses}
@@ -969,7 +1253,7 @@ export default function TaskPage() {
                 </label>
 
                 <div className="space-y-1.5">
-                  <label className="text-xs font-medium text-gray-500">{t("pauseThreshold")}</label>
+                  <label className="text-xs font-medium text-muted-foreground">{t("pauseThreshold")}</label>
                   <Input
                     type="number"
                     min={250}
@@ -981,7 +1265,7 @@ export default function TaskPage() {
                   />
                 </div>
 
-                <label className="flex items-center gap-2 text-sm text-gray-700">
+                <label className="flex items-center gap-2 text-sm text-foreground/80">
                   <input
                     type="checkbox"
                     checked={projectRemoveFillerWords}
@@ -992,7 +1276,7 @@ export default function TaskPage() {
                 </label>
 
                 <div className="space-y-1.5">
-                  <label className="text-xs font-medium text-gray-500">{t("extraWords")}</label>
+                  <label className="text-xs font-medium text-muted-foreground">{t("extraWords")}</label>
                   <Input
                     value={projectFilteredWords}
                     onChange={(e) => setProjectFilteredWords(e.target.value)}

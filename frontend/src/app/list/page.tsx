@@ -1,8 +1,9 @@
 "use client";
 
+import { removeTaskDrafts } from "@/lib/editor/draft-cache";
 import { useEffect, useState, useCallback, useRef } from "react";
 import { useTranslations } from "next-intl";
-import { ACTIVE_TASK_STATUSES, RESUMABLE_TASK_STATUSES } from "@/components/app/status-badge";
+import { ACTIVE_TASK_STATUSES, RETRYABLE_TASK_STATUSES } from "@/components/app/status-badge";
 import { PageLoading } from "@/components/app/page-state";
 import { Button } from "@/components/ui/button";
 
@@ -50,7 +51,7 @@ import Link from "next/link";
 
 type Task = GenerationSummary;
 
-type BatchAction = "cancel" | "resume" | "delete" | null;
+type BatchAction = "cancel" | "retry" | "delete" | null;
 
 const fetchTasksList = fetchGenerations;
 
@@ -145,12 +146,12 @@ export default function ListPage() {
   const selectedCount = selectedTasks.length;
   const completedCount = tasks.filter((task) => task.status === "completed").length;
   const activeCount = tasks.filter((task) => ACTIVE_TASK_STATUSES.includes(task.status)).length;
-  const attentionCount = tasks.filter((task) => RESUMABLE_TASK_STATUSES.includes(task.status)).length;
+  const attentionCount = tasks.filter((task) => RETRYABLE_TASK_STATUSES.includes(task.status)).length;
   const cancelableCount = selectedTasks.filter((task) =>
     ACTIVE_TASK_STATUSES.includes(task.status),
   ).length;
-  const resumableCount = selectedTasks.filter((task) =>
-    RESUMABLE_TASK_STATUSES.includes(task.status),
+  const retryableCount = selectedTasks.filter((task) =>
+    RETRYABLE_TASK_STATUSES.includes(task.status),
   ).length;
   const allVisibleSelected = tasks.length > 0 && tasks.every((task) => selectedTaskIds.includes(task.id));
   const someSelected = selectedCount > 0 && !allVisibleSelected;
@@ -262,20 +263,20 @@ export default function ListPage() {
     );
   };
 
-  const handleResumeSelected = async () => {
+  const handleRetrySelected = async () => {
     const targetTaskIds = selectedTasks
-      .filter((task) => RESUMABLE_TASK_STATUSES.includes(task.status))
+      .filter((task) => RETRYABLE_TASK_STATUSES.includes(task.status))
       .map((task) => task.id);
 
     await runBatchAction(
-      "resume",
+      "retry",
       targetTaskIds,
       (taskId) => fetch(`/api/tasks/${taskId}/resume`, { method: "POST" }),
       {
-        empty: t("resume.empty"),
-        fallback: t("resume.fallback"),
-        success: (count) => t("resume.success", { count }),
-        partial: (s, f, err) => t("resume.partial", { success: s, failed: f, error: err }),
+        empty: t("retry.empty"),
+        fallback: t("retry.fallback"),
+        success: (count) => t("retry.success", { count }),
+        partial: (s, f, err) => t("retry.partial", { success: s, failed: f, error: err }),
       },
     );
   };
@@ -286,7 +287,11 @@ export default function ListPage() {
     await runBatchAction(
       "delete",
       targetTaskIds,
-      (taskId) => fetch(`/api/tasks/${taskId}`, { method: "DELETE" }),
+      async (taskId) => {
+        const response = await fetch(`/api/tasks/${taskId}`, { method: "DELETE" });
+        if (response.ok) removeTaskDrafts(taskId);
+        return response;
+      },
       {
         empty: t("delete.empty"),
         fallback: t("delete.fallback"),
@@ -304,10 +309,10 @@ export default function ListPage() {
 
   if (!session?.user) {
     return (
-      <div className="min-h-screen bg-white">
+      <div className="min-h-screen bg-background">
         <div className="max-w-4xl mx-auto px-4 py-24 text-center">
-          <h1 className="text-3xl font-bold text-black mb-4">{t("signInTitle")}</h1>
-          <p className="text-gray-600 mb-8">
+          <h1 className="text-3xl font-bold text-foreground mb-4">{t("signInTitle")}</h1>
+          <p className="text-muted-foreground mb-8">
             {t("signInBody")}
           </p>
           <Link href="/sign-in">
@@ -325,7 +330,7 @@ export default function ListPage() {
     if (query && !task.source_title.toLowerCase().includes(query)) return false;
     if (filter === "ready") return task.status === "completed";
     if (filter === "active") return ACTIVE_TASK_STATUSES.includes(task.status);
-    if (filter === "attention") return RESUMABLE_TASK_STATUSES.includes(task.status);
+    if (filter === "attention") return RETRYABLE_TASK_STATUSES.includes(task.status);
     return true;
   });
   const filters: { id: typeof filter; label: string; count: number }[] = [
@@ -352,7 +357,7 @@ export default function ListPage() {
 
   return (
     <main className={cn("mx-auto w-full max-w-7xl px-4 py-8 sm:px-8 md:py-10", selectedCount > 0 && "pb-32")}>
-      <div className="flex flex-col gap-5 md:flex-row md:items-end md:justify-between">
+      <div data-tour="library-header" className="flex flex-col gap-5 md:flex-row md:items-end md:justify-between">
         <div>
           <h1 className="font-display text-3xl font-bold tracking-tight">{t("title")}</h1>
           <p className="mt-1 text-sm text-muted-foreground">
@@ -431,13 +436,13 @@ export default function ListPage() {
       )}
 
       {batchNotice && (
-        <Alert className={cn("mt-6", batchNotice.tone === "success" ? "border-emerald-200 bg-emerald-50/50" : "border-red-200 bg-red-50/50")}>
+        <Alert className={cn("mt-6", batchNotice.tone === "success" ? "border-emerald-200 bg-emerald-50/50 dark:border-emerald-900/60 dark:bg-emerald-950/40" : "border-red-200 bg-red-50/50 dark:border-red-900/60 dark:bg-red-950/40")}>
           {batchNotice.tone === "success" ? <CheckCircle className="h-4 w-4 text-emerald-600" /> : <AlertCircle className="h-4 w-4 text-red-600" />}
           <AlertDescription className="text-sm">{batchNotice.message}</AlertDescription>
         </Alert>
       )}
 
-      <div className="mt-6">
+      <div data-tour="library-content" className="mt-6">
         {isLoading ? (
           <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5">
             {[0, 1, 2, 3, 4].map((i) => <Skeleton key={i} className="aspect-[3/4] rounded-xl" />)}
@@ -479,7 +484,7 @@ export default function ListPage() {
           style={{ animation: "command-bar-in 0.25s cubic-bezier(0.16, 1, 0.3, 1) both" }}
         >
           <div
-            className="pointer-events-auto flex items-center gap-1 rounded-2xl border border-stone-800 bg-stone-950 px-2 py-2 shadow-2xl"
+            className="pointer-events-auto flex items-center gap-1 rounded-2xl border border-stone-800 bg-stone-950 px-2 py-2 shadow-2xl dark:border-stone-700 dark:bg-stone-800"
             style={{ animation: "command-bar-pulse 3s ease-in-out infinite" }}
           >
             {/* Select all checkbox */}
@@ -499,7 +504,7 @@ export default function ListPage() {
               </span>
             </div>
 
-            <Separator orientation="vertical" className="h-6 bg-stone-700" />
+            <Separator orientation="vertical" className="h-6 bg-stone-700 dark:bg-stone-600" />
 
             {/* Action buttons */}
             <div className="flex items-center gap-0.5 px-1">
@@ -510,7 +515,7 @@ export default function ListPage() {
                     size="sm"
                     onClick={() => void handleCancelSelected()}
                     disabled={cancelableCount === 0 || activeBatchAction !== null}
-                    className="text-stone-300 hover:text-white hover:bg-stone-800 disabled:text-stone-600 disabled:hover:bg-transparent"
+                    className="text-stone-300 hover:text-white hover:bg-stone-800 disabled:text-stone-600 disabled:hover:bg-transparent dark:hover:bg-stone-700 dark:disabled:text-stone-500"
                   >
                     {activeBatchAction === "cancel" ? (
                       <Loader2 className="w-4 h-4 animate-spin" />
@@ -519,7 +524,7 @@ export default function ListPage() {
                     )}
                     <span className="hidden sm:inline">{t("cancel.action")}</span>
                     {cancelableCount > 0 && (
-                      <span className="text-xs text-stone-500">{cancelableCount}</span>
+                      <span className="text-xs text-stone-500 dark:text-stone-400">{cancelableCount}</span>
                     )}
                   </Button>
                 </TooltipTrigger>
@@ -533,27 +538,27 @@ export default function ListPage() {
                   <Button
                     variant="ghost"
                     size="sm"
-                    onClick={() => void handleResumeSelected()}
-                    disabled={resumableCount === 0 || activeBatchAction !== null}
-                    className="text-stone-300 hover:text-white hover:bg-stone-800 disabled:text-stone-600 disabled:hover:bg-transparent"
+                    onClick={() => void handleRetrySelected()}
+                    disabled={retryableCount === 0 || activeBatchAction !== null}
+                    className="text-stone-300 hover:text-white hover:bg-stone-800 disabled:text-stone-600 disabled:hover:bg-transparent dark:hover:bg-stone-700 dark:disabled:text-stone-500"
                   >
-                    {activeBatchAction === "resume" ? (
+                    {activeBatchAction === "retry" ? (
                       <Loader2 className="w-4 h-4 animate-spin" />
                     ) : (
                       <RotateCcw className="w-4 h-4" />
                     )}
-                    <span className="hidden sm:inline">{t("resume.action")}</span>
-                    {resumableCount > 0 && (
-                      <span className="text-xs text-stone-500">{resumableCount}</span>
+                    <span className="hidden sm:inline">{t("retry.action")}</span>
+                    {retryableCount > 0 && (
+                      <span className="text-xs text-stone-500 dark:text-stone-400">{retryableCount}</span>
                     )}
                   </Button>
                 </TooltipTrigger>
                 <TooltipContent side="top" sideOffset={8}>
-                  {t("resume.tooltip", { count: resumableCount })}
+                  {t("retry.tooltip", { count: retryableCount })}
                 </TooltipContent>
               </Tooltip>
 
-              <Separator orientation="vertical" className="h-6 bg-stone-700" />
+              <Separator orientation="vertical" className="h-6 bg-stone-700 dark:bg-stone-600" />
 
               <Tooltip>
                 <TooltipTrigger asChild>
@@ -562,7 +567,7 @@ export default function ListPage() {
                     size="sm"
                     onClick={() => setShowDeleteDialog(true)}
                     disabled={selectedCount === 0 || activeBatchAction !== null}
-                    className="text-red-400 hover:text-red-300 hover:bg-red-950/50 disabled:text-stone-600 disabled:hover:bg-transparent"
+                    className="text-red-400 hover:text-red-300 hover:bg-red-950/50 disabled:text-stone-600 disabled:hover:bg-transparent dark:hover:bg-red-950/60 dark:disabled:text-stone-500"
                   >
                     {activeBatchAction === "delete" ? (
                       <Loader2 className="w-4 h-4 animate-spin" />
@@ -578,7 +583,7 @@ export default function ListPage() {
               </Tooltip>
             </div>
 
-            <Separator orientation="vertical" className="h-6 bg-stone-700" />
+            <Separator orientation="vertical" className="h-6 bg-stone-700 dark:bg-stone-600" />
 
             {/* Clear selection */}
             <Tooltip>
@@ -591,7 +596,7 @@ export default function ListPage() {
                     setBatchNotice(null);
                   }}
                   disabled={activeBatchAction !== null}
-                  className="text-stone-400 hover:text-white hover:bg-stone-800 rounded-xl"
+                  className="text-stone-400 hover:text-white hover:bg-stone-800 rounded-xl dark:hover:bg-stone-700"
                   aria-label={t("clearSelection")}
                 >
                   <X className="w-4 h-4" />

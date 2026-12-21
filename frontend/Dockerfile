@@ -85,6 +85,7 @@ ARG NEXT_PUBLIC_SOCIAL_PUBLISHING=
 ARG NEXT_PUBLIC_DATAFAST_WEBSITE_ID=
 ARG NEXT_PUBLIC_DATAFAST_DOMAIN=
 ARG NEXT_PUBLIC_DATAFAST_ALLOW_LOCALHOST=false
+ARG NEXT_PUBLIC_TILLY_WEBSITE_ID=
 ARG NEXT_PUBLIC_POSTHOG_KEY=
 ARG NEXT_PUBLIC_POSTHOG_HOST=https://eu.i.posthog.com
 ARG NEXT_PUBLIC_MAX_VIDEO_UPLOAD_BYTES=4000000000
@@ -106,6 +107,7 @@ ENV NEXT_PUBLIC_SOCIAL_PUBLISHING=${NEXT_PUBLIC_SOCIAL_PUBLISHING}
 ENV NEXT_PUBLIC_DATAFAST_WEBSITE_ID=${NEXT_PUBLIC_DATAFAST_WEBSITE_ID}
 ENV NEXT_PUBLIC_DATAFAST_DOMAIN=${NEXT_PUBLIC_DATAFAST_DOMAIN}
 ENV NEXT_PUBLIC_DATAFAST_ALLOW_LOCALHOST=${NEXT_PUBLIC_DATAFAST_ALLOW_LOCALHOST}
+ENV NEXT_PUBLIC_TILLY_WEBSITE_ID=${NEXT_PUBLIC_TILLY_WEBSITE_ID}
 ENV NEXT_PUBLIC_POSTHOG_KEY=${NEXT_PUBLIC_POSTHOG_KEY}
 ENV NEXT_PUBLIC_POSTHOG_HOST=${NEXT_PUBLIC_POSTHOG_HOST}
 ENV NEXT_PUBLIC_MAX_VIDEO_UPLOAD_BYTES=${NEXT_PUBLIC_MAX_VIDEO_UPLOAD_BYTES}
@@ -122,6 +124,7 @@ ENV NEXT_TELEMETRY_DISABLED=1
 
 # Install OpenSSL (required for Prisma) and curl for healthchecks
 RUN apt-get update && apt-get install -y openssl curl && rm -rf /var/lib/apt/lists/*
+RUN cd /tmp && npm pack cross-spawn@7.1.0 >/dev/null 2>&1 && tar xzf cross-spawn-7.1.0.tgz && rm -rf /usr/local/lib/node_modules/npm/node_modules/cross-spawn && mv package /usr/local/lib/node_modules/npm/node_modules/cross-spawn && rm -rf /tmp/* /root/.npm
 
 # Create a non-root user
 RUN groupadd --system --gid 1001 nodejs
@@ -145,6 +148,10 @@ COPY --from=builder --chown=nextjs:nodejs \
     /app/prisma-engine/libquery_engine-debian-openssl-3.0.x.so.node
 ENV PRISMA_QUERY_ENGINE_LIBRARY=/app/prisma-engine/libquery_engine-debian-openssl-3.0.x.so.node
 
+# Raises Node's 300-second limit for receiving a request, which cut off slow
+# streamed uploads to /api/upload with a 408 (see the file).
+COPY --chown=nextjs:nodejs frontend/server-request-timeout.cjs ./server-request-timeout.cjs
+
 USER nextjs
 
 EXPOSE 3107
@@ -153,4 +160,4 @@ ENV PORT=3107
 ENV HOSTNAME="0.0.0.0"
 
 # Start the application
-CMD ["node", "server.js"]
+CMD ["node", "--require", "./server-request-timeout.cjs", "server.js"]

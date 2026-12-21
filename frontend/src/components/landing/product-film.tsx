@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useLocale, useTranslations } from "next-intl";
-import { AnimatePresence, motion, useInView, useMotionValue, useReducedMotion, type MotionValue } from "motion/react";
+import { AnimatePresence, motion, useInView, useMotionValue, type MotionValue } from "motion/react";
 import {
   ArrowLeft, ArrowUp, Bot, Captions, ChartColumn, CheckCircle2, ChevronDown, Clapperboard, Clock, Download,
   ExternalLink, Film, Flame, Link2, Loader2, LogOut, MessageSquare, Paintbrush, Paperclip, Pause, Play, Plus, RefreshCw,
@@ -11,7 +11,7 @@ import {
 import Image from "next/image";
 
 import { ClipCover, ScoreRing } from "@/components/app/clip-cover";
-import { ProcessingPanel } from "@/components/app/clip-wall";
+import { ProcessingPanel, ProcessingSlots } from "@/components/app/clip-wall";
 import { StatusBadge } from "@/components/app/status-badge";
 import { SocialProviderIcon } from "@/components/social-provider-icon";
 import { Button } from "@/components/ui/button";
@@ -21,6 +21,7 @@ import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { VideoSourceIcon } from "@/components/video-source-icon";
+import { usePrefersReducedMotion } from "@/hooks/use-prefers-reduced-motion";
 import { DEMO_CLIPS, DEMO_SOURCE } from "@/lib/demo";
 import { formatClipDuration } from "@/lib/generations";
 import { cn } from "@/lib/utils";
@@ -312,9 +313,9 @@ function TaskScene({ frame }: { frame: Frame }) {
       <span className="inline-flex items-center gap-1 text-sm text-muted-foreground"><ArrowLeft className="size-3.5" />{t("back")}</span>
       <header className="mt-3 flex items-start justify-between gap-4">
         <div className="min-w-0 flex-1">
-          <h1 className={cn("text-3xl font-bold tracking-tight", SAFE_CONTENT_TITLE_CLASS)}>{DEMO_SOURCE.title}</h1>
+          <h1 className={cn("min-w-0 font-display text-3xl font-bold tracking-tight", !frame.complete && "title-sheen")}>{DEMO_SOURCE.title}</h1>
           <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-2 text-sm text-muted-foreground">
-            <StatusBadge status={status} />
+            {frame.complete && <StatusBadge status={status} />}
             <span className="flex items-center gap-1.5"><VideoSourceIcon source="youtube" className="size-3.5" aria-hidden />YouTube</span>
             <span className="flex items-center gap-1.5"><Clock className="size-3.5" />{new Intl.RelativeTimeFormat(locale, { numeric: "auto" }).format(0, "minute")}</span>
             {frame.complete && <span className="tabular-nums">{t("clipsTotal", { count: 2, duration: formatClipDuration(total) })}</span>}
@@ -360,12 +361,12 @@ function TaskScene({ frame }: { frame: Frame }) {
           </motion.div>
         ) : (
           <div className="space-y-8">
-            <ProcessingPanel status="processing" progress={frame.progress} message={message} readyCount={frame.ready} />
-            {frame.ready > 0 && (
-              <div className="grid grid-cols-5 gap-x-4 gap-y-6">
-                {Array.from({ length: frame.ready }, (_, i) => <FilmTile key={i} index={i} />)}
-              </div>
-            )}
+            <ProcessingPanel status="processing" progress={frame.progress} message={message}
+              remainingSeconds={(100 - frame.progress) * 2.4}
+              clipProgress={frame.progress >= 65 ? { current: Math.min(frame.ready + 1, 2), total: 2 } : null} />
+            <ProcessingSlots status="processing" progress={frame.progress} message={message} total={2} className="grid-cols-5 sm:grid-cols-5 lg:grid-cols-5">
+              {Array.from({ length: frame.ready }, (_, i) => <FilmTile key={i} index={i} />)}
+            </ProcessingSlots>
           </div>
         )}
       </div>
@@ -573,7 +574,7 @@ function Cursor({ x, y, pressed }: { x: MotionValue<number>; y: MotionValue<numb
 
 export function ProductFilm() {
   const t = useTranslations("marketing");
-  const reduceMotion = useReducedMotion();
+  const reduceMotion = usePrefersReducedMotion();
   const wrapRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLDivElement>(null);
   const scale = useCanvasScale(wrapRef);

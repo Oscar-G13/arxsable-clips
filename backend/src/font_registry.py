@@ -157,6 +157,108 @@ def find_font_path(
     return None
 
 
+# A user's font is uploaded to the API's disk. Captions are also rendered by
+# workers on other machines, so the font is kept in object storage as well and
+# a worker downloads it before the first render that needs it.
+
+
+def _font_storage():
+    from .media_storage import MediaStorage
+
+    storage = MediaStorage()
+    return storage if storage.enabled else None
+
+
+def _fetched_marker(font_path: Path) -> Path:
+    """Marks a copy downloaded from object storage, as opposed to the upload itself."""
+    return font_path.with_name(f".{font_path.name}.fetched")
+
+
+def user_font_reference(storage, user_id: str, filename: str) -> str:
+    return storage.reference(storage.key("fonts", sanitize_user_id_for_path(user_id), filename))
+
+
+def publish_user_font(font_path: Path, user_id: str) -> None:
+    storage = _font_storage()
+    if storage is not None:
+        storage.upload_file(font_path, storage.parse(user_font_reference(storage, user_id, font_path.name)))
+
+
+def unpublish_user_font(filename: str, user_id: str) -> None:
+    storage = _font_storage()
+    if storage is not None:
+        storage.delete(user_font_reference(storage, user_id, filename))
+
+
+def fetch_user_font(font_name: str, user_id: str) -> Path | None:
+    """Make a user's font available on this machine. None when the user has no such font."""
+    requested = (font_name or "").strip()
+    if not requested or not user_id or Path(requested).name != requested:
+        return None
+    storage = _font_storage()
+    local = find_user_font_path(requested, user_id)
+    if local is not None:
+        if storage is None or not _fetched_marker(local).exists():
+            return local
+        # A downloaded copy follows the stored font: the user may have deleted
+        # it, or deleted it and uploaded another file under the same name.
+        stored_size = storage.object_size(user_font_reference(storage, user_id, local.name))
+        if stored_size == local.stat().st_size:
+            return local
+        local.unlink(missing_ok=True)
+        _fetched_marker(local).unlink(missing_ok=True)
+        if stored_size is None:
+            return None
+    if storage is None:
+        return None
+    names = [requested] if Path(requested).suffix.lower() in SUPPORTED_FONT_EXTENSIONS else [
+        f"{requested}{extension}" for extension in SUPPORTED_FONT_EXTENSIONS
+    ]
+    directory = get_user_fonts_dir(user_id)
+    directory.mkdir(parents=True, exist_ok=True)
+    for name in names:
+        target = directory / name
+        if storage.fetch(user_font_reference(storage, user_id, name), target):
+            _fetched_marker(target).touch()
+            return target
+    return None
+
+
+def publish_local_user_fonts() -> int:
+    """Store user fonts that only exist on this disk.
+
+    Fonts uploaded before they were kept in object storage are on the API's
+    disk only. Downloaded copies are skipped, so a font the user deleted is
+    not stored again from a worker's cache.
+    """
+    import logging
+
+    from .media_storage import STORAGE_ERRORS
+
+    storage = _font_storage()
+    if storage is None or not USER_FONTS_DIR.is_dir():
+        return 0
+    published = 0
+    try:
+        stored = set()
+        prefix = storage.key("fonts") + "/"
+        for page in storage.client.get_paginator("list_objects_v2").paginate(Bucket=storage.bucket, Prefix=prefix):
+            stored.update(obj["Key"] for obj in page.get("Contents", []))
+        for directory in USER_FONTS_DIR.iterdir():
+            if not directory.is_dir():
+                continue
+            for font_path in directory.iterdir():
+                if font_path.suffix.lower() not in SUPPORTED_FONT_EXTENSIONS or _fetched_marker(font_path).exists():
+                    continue
+                key = storage.key("fonts", directory.name, font_path.name)
+                if key not in stored:
+                    storage.upload_file(font_path, key)
+                    published += 1
+    except STORAGE_ERRORS:
+        logging.getLogger(__name__).warning("User fonts will be copied to object storage on a later pass")
+    return published
+
+
 def _decode_ttf_name(raw_value: bytes, platform_id: int) -> str:
     encodings = ["utf-16-be"] if platform_id in {0, 3} else ["mac_roman", "utf-8"]
     for encoding in encodings:
@@ -253,16 +355,20 @@ def get_font_family_name(font_path: Path) -> str | None:
     return None
 
 
-def _parse_cmap_codepoints(data: bytes) -> frozenset[int] | None:
+def _table_offsets(data: bytes) -> dict[bytes, int]:
     num_tables = struct.unpack_from(">H", data, 4)[0]
-    cmap_offset = None
+    offsets: dict[bytes, int] = {}
     for table_index in range(num_tables):
         tag, _checksum, table_offset, _length = struct.unpack_from(
             ">4sIII", data, 12 + table_index * 16
         )
-        if tag == b"cmap":
-            cmap_offset = table_offset
-            break
+        offsets[tag] = table_offset
+    return offsets
+
+
+def _parse_cmap(data: bytes) -> dict[int, int] | None:
+    """Map Unicode codepoints to glyph ids from the font's cmap table."""
+    cmap_offset = _table_offsets(data).get(b"cmap")
     if cmap_offset is None:
         return None
 
@@ -277,7 +383,7 @@ def _parse_cmap_codepoints(data: bytes) -> frozenset[int] | None:
             fmt = struct.unpack_from(">H", data, cmap_offset + offset)[0]
             subtables.setdefault(fmt, cmap_offset + offset)
 
-    codepoints: set[int] = set()
+    glyphs: dict[int, int] = {}
     if 12 in subtables:
         start = subtables[12]
         group_count = struct.unpack_from(">I", data, start + 12)[0]
@@ -286,8 +392,9 @@ def _parse_cmap_codepoints(data: bytes) -> frozenset[int] | None:
                 ">III", data, start + 16 + group * 12
             )
             if first_glyph:
-                codepoints.update(range(first, last + 1))
-        return frozenset(codepoints)
+                for code in range(first, last + 1):
+                    glyphs[code] = first_glyph + code - first
+        return glyphs
 
     if 4 not in subtables:
         return None
@@ -313,8 +420,13 @@ def _parse_cmap_codepoints(data: bytes) -> frozenset[int] | None:
                 if glyph:
                     glyph = (glyph + delta) & 0xFFFF
             if glyph:
-                codepoints.add(code)
-    return frozenset(codepoints)
+                glyphs[code] = glyph
+    return glyphs
+
+
+def _parse_cmap_codepoints(data: bytes) -> frozenset[int] | None:
+    glyphs = _parse_cmap(data)
+    return None if glyphs is None else frozenset(glyphs)
 
 
 @lru_cache(maxsize=128)
@@ -338,6 +450,74 @@ def get_font_codepoints(font_path: Path) -> frozenset[int] | None:
     except OSError:
         return None
     return _cached_font_codepoints(str(font_path), stat.st_mtime_ns, stat.st_size)
+
+
+class FontAdvanceMetrics:
+    """Horizontal advances of a font, scaled the way libass sizes ASS fonts.
+
+    libass treats an ASS ``Fontsize`` as the font's usWinAscent + usWinDescent
+    height, not its em size, so ``em_per_size`` converts one to the other.
+    Kerning is ignored: it only tightens text, keeping widths conservative.
+    """
+
+    def __init__(self, em_per_size: float, advances: dict[int, float], fallback: float):
+        self.em_per_size = em_per_size
+        self.advances = advances  # codepoint -> advance in em
+        self.fallback = fallback  # average advance, in em, for unmapped codepoints
+
+    def text_width(self, text: str, size: float) -> float:
+        em = sum(self.advances.get(ord(ch), self.fallback) for ch in text)
+        return em * self.em_per_size * size
+
+
+def _parse_advance_metrics(data: bytes) -> FontAdvanceMetrics | None:
+    tables = _table_offsets(data)
+    if not {b"head", b"hhea", b"hmtx"} <= tables.keys():
+        return None
+    units_per_em = struct.unpack_from(">H", data, tables[b"head"] + 18)[0]
+    ascender, descender = struct.unpack_from(">hh", data, tables[b"hhea"] + 4)
+    metric_count = struct.unpack_from(">H", data, tables[b"hhea"] + 34)[0]
+    if not units_per_em or not metric_count:
+        return None
+    height = ascender - descender
+    if b"OS/2" in tables:
+        win_ascent, win_descent = struct.unpack_from(">HH", data, tables[b"OS/2"] + 74)
+        if win_ascent + win_descent:
+            height = win_ascent + win_descent
+    if height <= 0:
+        height = units_per_em
+
+    hmtx = tables[b"hmtx"]
+    glyph_advances = [
+        struct.unpack_from(">H", data, hmtx + index * 4)[0] for index in range(metric_count)
+    ]
+    glyphs = _parse_cmap(data) or {}
+    advances = {
+        code: glyph_advances[min(glyph, metric_count - 1)] / units_per_em
+        for code, glyph in glyphs.items()
+    }
+    letters = [advances[ord(ch)] for ch in "abcdefghijklmnopqrstuvwxyz" if ord(ch) in advances]
+    fallback = sum(letters) / len(letters) if letters else 0.6
+    return FontAdvanceMetrics(units_per_em / height, advances, fallback)
+
+
+@lru_cache(maxsize=32)
+def _cached_advance_metrics(
+    path: str, modified_ns: int, size: int
+) -> FontAdvanceMetrics | None:
+    try:
+        return _parse_advance_metrics(Path(path).read_bytes())
+    except Exception:
+        return None
+
+
+def get_font_advance_metrics(font_path: Path) -> FontAdvanceMetrics | None:
+    """Advance widths for measuring rendered text (None if unreadable)."""
+    try:
+        stat = Path(font_path).stat()
+    except OSError:
+        return None
+    return _cached_advance_metrics(str(font_path), stat.st_mtime_ns, stat.st_size)
 
 
 def sanitize_font_stem(file_name: str) -> str:

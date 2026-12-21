@@ -42,6 +42,8 @@ pnpm run lint
 
 ## Backend
 
+Install ffmpeg and Tesseract with English language data (`tesseract-ocr`, `tesseract-ocr-eng` on Debian/Ubuntu). The Docker image includes both. Tesseract checks on-screen interruption notices locally; it does not call an AI service.
+
 ```bash
 cd backend
 uv venv .venv
@@ -55,7 +57,7 @@ Run the worker separately:
 ```bash
 cd backend
 source .venv/bin/activate
-arq src.workers.tasks.WorkerSettings
+python -m src.workers.run_workers
 ```
 
 ## Frontend Development Notes

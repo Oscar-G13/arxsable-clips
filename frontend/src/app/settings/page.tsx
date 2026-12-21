@@ -58,6 +58,7 @@ export default function SettingsPage() {
   const [billingSummary, setBillingSummary] = useState<BillingSummary | null>(null);
   const [savedSnapshot, setSavedSnapshot] = useState<string | null>(null);
   const [isBillingActionLoading, setIsBillingActionLoading] = useState(false);
+  const [canCancelTransfer, setCanCancelTransfer] = useState(false);
   const [billingInterval, setBillingInterval] = useState<BillingInterval>("month");
   const { data: session, isPending } = useSession();
   const socialAccess = useSocialAccess(Boolean(session?.user));
@@ -208,7 +209,7 @@ export default function SettingsPage() {
       setIsBillingActionLoading(true);
       const response = await fetch("/api/billing/portal", { method: "POST" });
       const responseText = await response.text();
-      let data: { url?: string; error?: string } = {};
+      let data: { url?: string; error?: string; code?: string } = {};
       if (responseText) {
         try {
           data = JSON.parse(responseText);
@@ -218,11 +219,29 @@ export default function SettingsPage() {
       }
 
       if (!response.ok || !data.url) {
+        setCanCancelTransfer(data.code === "billing_transfer_pending");
         throw new Error(data.error || t("plan.actionFailed"));
       }
 
       track("billing_portal_opened", { plan: billingSummary.plan });
       window.location.href = data.url;
+    } catch (billingError) {
+      setError(billingError instanceof Error ? billingError.message : t("plan.actionFailed"));
+    } finally {
+      setIsBillingActionLoading(false);
+    }
+  };
+
+  const cancelTransferRenewal = async () => {
+    if (!window.confirm(t("plan.transferCancelConfirm"))) return;
+    setIsBillingActionLoading(true);
+    try {
+      const response = await fetch("/api/billing/cancel", { method: "POST" });
+      const data: { error?: string } = await response.json();
+      if (!response.ok) throw new Error(data.error || t("plan.actionFailed"));
+      setCanCancelTransfer(false);
+      setError(null);
+      toast.success(t("plan.transferCancelSuccess"));
     } catch (billingError) {
       setError(billingError instanceof Error ? billingError.message : t("plan.actionFailed"));
     } finally {
@@ -312,13 +331,13 @@ export default function SettingsPage() {
           <LanguageSwitcher />
         </Section>
 
-        <Section icon={<Type className="size-4" />} title={t("captions.title")} description={t("captions.description")}>
+        <Section tour="settings-captions" icon={<Type className="size-4" />} title={t("captions.title")} description={t("captions.description")}>
           <div className="grid gap-6 sm:grid-cols-[minmax(0,1fr)_150px]">
             <div className="space-y-5">
               <div className="space-y-2">
-                <Label className="text-sm">{t("captions.font")}</Label>
+                <Label htmlFor="caption-default-font" className="text-sm">{t("captions.font")}</Label>
                 <Select value={fontFamily} onValueChange={setFontFamily} disabled={isLoading}>
-                  <SelectTrigger className="w-full"><SelectValue placeholder={t("captions.selectFont")} /></SelectTrigger>
+                  <SelectTrigger id="caption-default-font" className="w-full"><SelectValue placeholder={t("captions.selectFont")} /></SelectTrigger>
                   <SelectContent>
                     {availableFonts.map((font) => (
                       <FontSelectOption key={font.name} font={font} />
@@ -396,7 +415,7 @@ export default function SettingsPage() {
         </Section>
 
         {billingSummary?.monetization_enabled && (
-          <Section id="plan" icon={<CreditCard className="size-4" />} title={t("plan.title")} description={paymentNeedsUpdate || isPaidBillingPlan(billingSummary.plan) ? t("plan.paidDescription") : t("plan.freeDescription")}>
+          <Section id="plan" tour="settings-plan" icon={<CreditCard className="size-4" />} title={t("plan.title")} description={paymentNeedsUpdate || isPaidBillingPlan(billingSummary.plan) ? t("plan.paidDescription") : t("plan.freeDescription")}>
             <div className="space-y-4">
               <div className="rounded-xl bg-muted/50 p-4">
                 <div className="flex items-baseline justify-between gap-3">
@@ -598,9 +617,12 @@ export default function SettingsPage() {
         />
 
         {error && (
-          <Alert className="border-red-200 bg-red-50">
+          <Alert className="border-red-200 bg-red-50 dark:border-red-900/60 dark:bg-red-950/40">
             <AlertCircle className="h-4 w-4 text-red-500" />
-            <AlertDescription className="text-sm text-red-700">{error}</AlertDescription>
+            <AlertDescription className="text-sm text-red-700 dark:text-red-300">
+              {error}
+              {canCancelTransfer && <Button type="button" variant="outline" className="ml-3" disabled={isBillingActionLoading} onClick={cancelTransferRenewal}>{t("plan.transferCancel")}</Button>}
+            </AlertDescription>
           </Alert>
         )}
       </div>
@@ -622,9 +644,9 @@ export default function SettingsPage() {
   );
 }
 
-function Section({ id, icon, title, description, children }: { id?: string; icon: React.ReactNode; title: string; description: string; children: React.ReactNode }) {
+function Section({ id, tour, icon, title, description, children }: { id?: string; /** `data-tour` target for the welcome tour. */ tour?: string; icon: React.ReactNode; title: string; description: string; children: React.ReactNode }) {
   return (
-    <section id={id} className="scroll-mt-6 rounded-2xl border bg-background">
+    <section id={id} data-tour={tour} className="scroll-mt-6 rounded-2xl border bg-background">
       <div className="flex items-start gap-3 border-b px-5 py-4">
         <span className="mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-lg bg-muted">{icon}</span>
         <div>

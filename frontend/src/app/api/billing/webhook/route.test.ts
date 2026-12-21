@@ -1,6 +1,7 @@
 import { POST } from "./route";
 import { fetchBackend } from "@/server/backend-api";
 import { getPrismaClient } from "@/server/prisma";
+import { getPostHogServer } from "@/server/posthog";
 import { getServerStripeClient } from "@/server/stripe";
 
 vi.mock("@/lib/monetization", () => ({
@@ -17,6 +18,10 @@ vi.mock("@/server/stripe", () => ({
 
 vi.mock("@/server/backend-api", () => ({
   fetchBackend: vi.fn(),
+}));
+
+vi.mock("@/server/posthog", () => ({
+  getPostHogServer: vi.fn(),
 }));
 
 describe("/api/billing/webhook", () => {
@@ -466,6 +471,159 @@ describe("/api/billing/webhook", () => {
     );
   });
 
+  describe("scheduled cancellation emails", () => {
+    function mockCancellationUpdate(
+      changes: Record<string, unknown> = {},
+      previousAttributes: Record<string, unknown> = {
+        cancel_at_period_end: false,
+        cancel_at: null,
+      },
+    ) {
+      const createEvent = vi.fn().mockResolvedValue({});
+      const deleteEvent = vi.fn().mockResolvedValue({});
+      const updateMany = vi.fn().mockResolvedValue({ count: 1 });
+      const findFirst = vi.fn().mockResolvedValue({
+        id: "user-1",
+        plan: "pro",
+        subscription_provider: "stripe",
+        subscription_status: "active",
+      });
+      vi.mocked(getPrismaClient).mockReturnValue({
+        stripeWebhookEvent: { create: createEvent, delete: deleteEvent },
+        user: { updateMany, findFirst },
+      } as never);
+      const subscription = {
+        id: "sub_123",
+        customer: "cus_123",
+        status: "active",
+        cancel_at_period_end: true,
+        cancel_at: 1772592000,
+        trial_end: null,
+        items: {
+          data: [{
+            price: { id: "price_pro" },
+            current_period_start: 1770000000,
+            current_period_end: 1772592000,
+          }],
+        },
+        ...changes,
+      };
+      const retrieveSubscription = vi.fn().mockResolvedValue(subscription);
+      vi.mocked(getServerStripeClient).mockReturnValue({
+        webhooks: {
+          constructEvent: vi.fn().mockReturnValue({
+            id: "evt_scheduled_cancellation",
+            type: "customer.subscription.updated",
+            data: { previous_attributes: previousAttributes, object: subscription },
+          }),
+        },
+        subscriptions: { retrieve: retrieveSubscription },
+      } as never);
+      vi.mocked(fetchBackend).mockResolvedValue(new Response("{}", { status: 200 }));
+      const deliver = () => POST(new Request("http://localhost/api/billing/webhook", {
+        method: "POST",
+        headers: { "stripe-signature": "sig" },
+        body: "{}",
+      }));
+      return { deliver, createEvent, deleteEvent, updateMany, findFirst, retrieveSubscription };
+    }
+
+    it.each([
+      { cancel_at_period_end: true, cancel_at: 1772592000 },
+      { cancel_at_period_end: true, cancel_at: null },
+      { cancel_at_period_end: false, cancel_at: 1772592000 },
+    ])("emails immediately when cancellation is newly scheduled: %j", async (changes) => {
+      const { deliver, updateMany, findFirst } = mockCancellationUpdate(changes);
+
+      expect((await deliver()).status).toBe(200);
+
+      expect(updateMany).toHaveBeenCalledWith(expect.objectContaining({
+        data: expect.objectContaining({ plan: "pro", subscription_status: "active" }),
+      }));
+      expect(findFirst).toHaveBeenLastCalledWith({
+        where: {
+          stripe_customer_id: "cus_123",
+          stripe_subscription_id: "sub_123",
+          subscription_provider: "stripe",
+          subscription_cancel_at: { not: null },
+        },
+        select: { id: true },
+      });
+      expect(fetchBackend).toHaveBeenCalledExactlyOnceWith("/billing/subscription-email", expect.objectContaining({
+        userId: "user-1",
+        body: JSON.stringify({ event: "cancellation_scheduled" }),
+      }));
+      expect(updateMany.mock.invocationCallOrder[0]).toBeLessThan(vi.mocked(fetchBackend).mock.invocationCallOrder[0]);
+    });
+
+    it.each([
+      { changes: { cancel_at_period_end: false, cancel_at: null }, previous: { cancel_at_period_end: true, cancel_at: 1772592000 } },
+      { changes: {}, previous: { metadata: {} } },
+      { changes: {}, previous: {} },
+      { changes: {}, previous: { cancel_at: 1772500000 } },
+      { changes: {}, previous: { cancel_at_period_end: false } },
+      { changes: { status: "canceled" }, previous: { cancel_at_period_end: false, cancel_at: null } },
+    ])("does not email for a resumed, existing, rescheduled, or ended cancellation: %j", async ({ changes, previous }) => {
+      const { deliver } = mockCancellationUpdate(changes, previous);
+
+      expect((await deliver()).status).toBe(200);
+      expect(fetchBackend).not.toHaveBeenCalled();
+    });
+
+    it("does not email when the user no longer owns this Stripe subscription", async () => {
+      const { deliver, findFirst } = mockCancellationUpdate();
+      findFirst.mockResolvedValueOnce({ plan: "pro" }).mockResolvedValueOnce(null);
+
+      expect((await deliver()).status).toBe(200);
+      expect(fetchBackend).not.toHaveBeenCalled();
+    });
+
+    it("does not resend a successfully processed event", async () => {
+      const { deliver, createEvent } = mockCancellationUpdate();
+
+      expect((await deliver()).status).toBe(200);
+      createEvent.mockRejectedValueOnce({ code: "P2002" });
+      expect((await deliver()).status).toBe(200);
+      expect(fetchBackend).toHaveBeenCalledTimes(1);
+    });
+
+    it("allows Stripe to retry if the email service fails after the state is synced", async () => {
+      const { deliver, deleteEvent } = mockCancellationUpdate();
+      vi.mocked(fetchBackend).mockResolvedValueOnce(new Response("SES unavailable", { status: 503 }));
+
+      await expect(deliver()).rejects.toThrow("Backend subscription email failed with 503");
+      expect(deleteEvent).toHaveBeenCalledWith({ where: { id: "evt_scheduled_cancellation" } });
+      expect((await deliver()).status).toBe(200);
+      expect(fetchBackend).toHaveBeenCalledTimes(2);
+    });
+
+    it("syncs the live subscription and skips the email when a retry arrives after a resume", async () => {
+      const { deliver, updateMany, retrieveSubscription } = mockCancellationUpdate();
+      retrieveSubscription.mockResolvedValueOnce({
+        id: "sub_123",
+        customer: "cus_123",
+        status: "active",
+        cancel_at_period_end: false,
+        cancel_at: null,
+        trial_end: null,
+        items: {
+          data: [{
+            price: { id: "price_pro" },
+            current_period_start: 1770000000,
+            current_period_end: 1772592000,
+          }],
+        },
+      });
+
+      expect((await deliver()).status).toBe(200);
+      expect(retrieveSubscription).toHaveBeenCalledWith("sub_123");
+      expect(updateMany).toHaveBeenCalledWith(expect.objectContaining({
+        data: expect.objectContaining({ subscription_cancel_at: null }),
+      }));
+      expect(fetchBackend).not.toHaveBeenCalled();
+    });
+  });
+
   it("scopes non-paid subscription updates so they cannot clobber an Apple entitlement", async () => {
     const updateMany = vi.fn().mockResolvedValue({ count: 0 });
     const stripe = {
@@ -817,5 +975,257 @@ describe("/api/billing/webhook upgrade payment", () => {
       subscription("price_scale", "active", upgradeInvoice("open", 1500)),
     );
     expect(duplicateUpdate.plan).toBe("scale");
+  });
+});
+
+describe("/api/billing/webhook analytics", () => {
+  const env = process.env;
+  const capture = vi.fn();
+
+  beforeEach(() => {
+    vi.resetAllMocks();
+    vi.mocked(getPostHogServer).mockReturnValue({ capture } as never);
+    vi.mocked(fetchBackend).mockResolvedValue(new Response("{}", { status: 200 }));
+    process.env = {
+      ...env,
+      STRIPE_WEBHOOK_SECRET: "whsec_test",
+      STRIPE_PRO_PRICE_ID: "price_pro",
+      STRIPE_SCALE_PRICE_ID: "price_scale",
+      STRIPE_PRO_ANNUAL_PRICE_ID: "price_pro_annual",
+    };
+  });
+
+  afterAll(() => {
+    process.env = env;
+  });
+
+  /** A dedup table that behaves like the real one: a second insert of an id fails with P2002. */
+  function webhookEvents() {
+    const ids = new Set<string>();
+    return {
+      ids,
+      create: vi.fn(async ({ data }: { data: { id: string } }) => {
+        if (ids.has(data.id)) throw { code: "P2002" };
+        ids.add(data.id);
+        return {};
+      }),
+      delete: vi.fn(async ({ where }: { where: { id: string } }) => {
+        ids.delete(where.id);
+        return {};
+      }),
+    };
+  }
+
+  function deliver() {
+    return POST(new Request("http://localhost/api/billing/webhook", {
+      method: "POST",
+      headers: { "stripe-signature": "sig" },
+      body: "{}",
+    }));
+  }
+
+  function stripeEvent(id: string, type: string, object: Record<string, unknown>, extra: Record<string, unknown> = {}) {
+    vi.mocked(getServerStripeClient).mockReturnValue({
+      webhooks: { constructEvent: vi.fn().mockReturnValue({ id, type, created: 1793491200, data: { object } }) },
+      ...extra,
+    } as never);
+  }
+
+  const activeSubscription = {
+    id: "sub_123",
+    customer: "cus_123",
+    status: "active",
+    trial_end: null,
+    cancel_at: null,
+    cancel_at_period_end: false,
+    items: {
+      data: [{
+        price: { id: "price_pro_annual", recurring: { interval: "year" } },
+        current_period_start: 1770000000,
+        current_period_end: 1801536000,
+      }],
+    },
+  };
+
+  it("sends subscription_started once, after checkout is processed", async () => {
+    vi.mocked(getPrismaClient).mockReturnValue({
+      stripeWebhookEvent: webhookEvents(),
+      user: { update: vi.fn().mockResolvedValue({}), updateMany: vi.fn().mockResolvedValue({ count: 1 }) },
+    } as never);
+    stripeEvent(
+      "evt_checkout",
+      "checkout.session.completed",
+      {
+        mode: "subscription",
+        customer: "cus_123",
+        subscription: "sub_123",
+        metadata: { userId: "user-1", plan: "pro", interval: "year", creator_code: "CREATORCODE" },
+      },
+      { subscriptions: { retrieve: vi.fn().mockResolvedValue(activeSubscription) } },
+    );
+
+    expect((await deliver()).status).toBe(200);
+    expect((await deliver()).status).toBe(200);
+
+    expect(capture).toHaveBeenCalledTimes(1);
+    expect(capture).toHaveBeenCalledWith(expect.objectContaining({
+      distinctId: "user-1",
+      event: "subscription_started",
+      timestamp: new Date(1793491200 * 1000),
+      uuid: expect.stringMatching(/^[0-9a-f-]{36}$/),
+      properties: {
+        plan: "pro",
+        interval: "year",
+        provider: "stripe",
+        trial: false,
+        has_creator_code: true,
+        platform: "web-server",
+        $set: { plan: "pro", subscription_status: "active" },
+      },
+    }));
+    // The code itself is not sent.
+    expect(JSON.stringify(capture.mock.calls[0][0])).not.toContain("CREATORCODE");
+  });
+
+  it("sends nothing for a failed delivery and once for its retry", async () => {
+    vi.mocked(getPrismaClient).mockReturnValue({
+      stripeWebhookEvent: webhookEvents(),
+      user: { update: vi.fn().mockResolvedValue({}), updateMany: vi.fn().mockResolvedValue({ count: 1 }) },
+    } as never);
+    const retrieve = vi.fn()
+      .mockRejectedValueOnce(new Error("Stripe unavailable"))
+      .mockResolvedValue(activeSubscription);
+    stripeEvent(
+      "evt_checkout_retry",
+      "checkout.session.completed",
+      { mode: "subscription", customer: "cus_123", subscription: "sub_123", metadata: { userId: "user-1" } },
+      { subscriptions: { retrieve } },
+    );
+
+    await expect(deliver()).rejects.toThrow("Stripe unavailable");
+    expect(capture).not.toHaveBeenCalled();
+
+    expect((await deliver()).status).toBe(200);
+    expect(capture).toHaveBeenCalledTimes(1);
+    expect(capture.mock.calls[0][0].event).toBe("subscription_started");
+  });
+
+  it("sends subscription_cancel_scheduled once, only after the cancellation email went out", async () => {
+    const scheduled = { ...activeSubscription, cancel_at_period_end: true, cancel_at: 1801536000 };
+    vi.mocked(getPrismaClient).mockReturnValue({
+      stripeWebhookEvent: webhookEvents(),
+      user: {
+        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
+        findFirst: vi.fn().mockResolvedValue({ id: "user-1", plan: "pro", subscription_provider: "stripe" }),
+      },
+    } as never);
+    vi.mocked(getServerStripeClient).mockReturnValue({
+      webhooks: {
+        constructEvent: vi.fn().mockReturnValue({
+          id: "evt_cancel",
+          type: "customer.subscription.updated",
+          data: { previous_attributes: { cancel_at_period_end: false, cancel_at: null }, object: scheduled },
+        }),
+      },
+      subscriptions: { retrieve: vi.fn().mockResolvedValue(scheduled) },
+    } as never);
+    vi.mocked(fetchBackend).mockResolvedValueOnce(new Response("SES unavailable", { status: 503 }));
+
+    await expect(deliver()).rejects.toThrow();
+    expect(capture).not.toHaveBeenCalled();
+
+    expect((await deliver()).status).toBe(200);
+    expect((await deliver()).status).toBe(200);
+    expect(capture).toHaveBeenCalledTimes(1);
+    expect(capture).toHaveBeenCalledWith(expect.objectContaining({
+      distinctId: "user-1",
+      event: "subscription_cancel_scheduled",
+      properties: expect.objectContaining({ plan: "pro", interval: "year", provider: "stripe" }),
+    }));
+  });
+
+  it("counts a renewal once although Stripe sends invoice.paid and invoice.payment_succeeded", async () => {
+    const events = webhookEvents();
+    vi.mocked(getPrismaClient).mockReturnValue({
+      stripeWebhookEvent: events,
+      user: {
+        findFirst: vi.fn().mockResolvedValue({
+          id: "user-1",
+          plan: "pro",
+          subscription_provider: "stripe",
+          pending_plan: null,
+          pending_plan_invoice_id: null,
+        }),
+        updateMany: vi.fn().mockResolvedValue({ count: 0 }),
+      },
+    } as never);
+    const invoice = {
+      id: "in_renewal",
+      customer: "cus_123",
+      status: "paid",
+      billing_reason: "subscription_cycle",
+      amount_due: 999,
+      lines: { data: [{ amount: 999, period: { start: 1770000000, end: 1772592000 } }] },
+    };
+
+    stripeEvent("evt_invoice_paid", "invoice.paid", invoice);
+    expect((await deliver()).status).toBe(200);
+    stripeEvent("evt_invoice_payment_succeeded", "invoice.payment_succeeded", invoice);
+    expect((await deliver()).status).toBe(200);
+
+    expect(capture).toHaveBeenCalledTimes(1);
+    expect(capture).toHaveBeenCalledWith(expect.objectContaining({
+      distinctId: "user-1",
+      event: "subscription_renewed",
+      properties: expect.objectContaining({ plan: "pro", interval: "month", provider: "stripe" }),
+    }));
+    expect(events.ids.has("posthog:subscription_renewed:in_renewal")).toBe(true);
+  });
+
+  it("does not count the first invoice or a plan change as a renewal", async () => {
+    vi.mocked(getPrismaClient).mockReturnValue({
+      stripeWebhookEvent: webhookEvents(),
+      user: {
+        findFirst: vi.fn().mockResolvedValue({ id: "user-1", plan: "pro", subscription_provider: "stripe" }),
+        updateMany: vi.fn().mockResolvedValue({ count: 0 }),
+      },
+    } as never);
+
+    for (const reason of ["subscription_create", "subscription_update"]) {
+      stripeEvent(`evt_${reason}`, "invoice.paid", {
+        id: `in_${reason}`,
+        customer: "cus_123",
+        status: "paid",
+        billing_reason: reason,
+        lines: { data: [] },
+      });
+      expect((await deliver()).status).toBe(200);
+    }
+    expect(capture).not.toHaveBeenCalled();
+  });
+
+  it("sends subscription_canceled and sets the person back to free", async () => {
+    vi.mocked(getPrismaClient).mockReturnValue({
+      stripeWebhookEvent: webhookEvents(),
+      affiliate: { findUnique: vi.fn().mockResolvedValue(null) },
+      user: {
+        findFirst: vi.fn().mockResolvedValue({ id: "user-1", subscription_provider: "stripe" }),
+        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
+      },
+    } as never);
+    stripeEvent("evt_deleted", "customer.subscription.deleted", { ...activeSubscription, status: "canceled" });
+
+    expect((await deliver()).status).toBe(200);
+    expect(capture).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      distinctId: "user-1",
+      event: "subscription_canceled",
+      properties: expect.objectContaining({
+        plan: "pro",
+        interval: "year",
+        provider: "stripe",
+        kept_creator_pro: false,
+        $set: { plan: "free", subscription_status: "canceled" },
+      }),
+    }));
   });
 });

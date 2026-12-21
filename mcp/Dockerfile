@@ -14,7 +14,7 @@ RUN apt-get update \
 
 ENV PATH="/root/.local/bin:${PATH}"
 
-COPY pyproject.toml uv.lock* ./
+COPY pyproject.toml uv.lock ./
 COPY src/ ./src/
 COPY README.md ./
 
@@ -22,4 +22,4 @@ RUN uv sync --frozen --no-dev
 
 EXPOSE 9100
 
-CMD [".venv/bin/supoclip-mcp"]
+CMD ["/app/.venv/bin/supoclip-mcp"]

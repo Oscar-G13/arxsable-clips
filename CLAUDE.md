@@ -11,14 +11,15 @@ Arx Clips is an open-source alternative to OpusClip — an AI-powered video clip
 ### Docker (recommended)
 
 ```bash
-docker-compose up -d              # Start all 5 services
+docker-compose up -d              # Start all 6 services
 docker-compose up -d --build      # Rebuild after changes
 docker-compose logs -f backend    # Debug backend
 docker-compose logs -f worker     # Debug video processing
+docker-compose logs -f ai-worker  # Debug AI editing in the clip studio
 docker-compose down               # Stop all services
 ```
 
-Services: Frontend (:3107), Backend API (:8000, docs at /docs), Worker (ARQ), PostgreSQL (:5432), Redis (:6379)
+Services: Frontend (:3107), Backend API (:8000, docs at /docs), Worker (ARQ), AI worker (ARQ, `supoclip_ai` queue), PostgreSQL (:5432), Redis (:6379)
 
 ### Backend (local)
 
@@ -32,8 +33,8 @@ uv sync
 # API server (uses refactored entry point)
 uvicorn src.main:app --reload --host 0.0.0.0 --port 8000
 
-# Worker process (required for video processing)
-arq src.workers.tasks.WorkerSettings
+# Worker process (required for video processing). Also starts the cron worker.
+python -m src.workers.run_workers
 ```
 
 ### Frontend (local)
@@ -46,9 +47,14 @@ pnpm run build        # Prisma generate + Next.js build
 pnpm run lint
 ```
 
-### No tests
+### Tests
 
-The project currently has no test files.
+```bash
+cd backend && .venv/bin/pytest                  # unit + integration (needs Postgres/Redis; TEST_DATABASE_URL)
+cd backend && .venv/bin/pytest --no-cov tests/unit/test_workflow_options.py   # one file (coverage gate is in addopts)
+cd frontend && pnpm run test                    # vitest; pnpm run lint && pnpm exec tsc --noEmit
+cd mcp && uv run --with pytest pytest tests -q
+```
 
 ## Architecture
 
@@ -79,6 +85,10 @@ utils/               → Thread pool helpers for blocking operations (async_help
 - Blocking operations (video processing, downloads, transcription) wrapped in `run_in_thread()` to avoid blocking the async event loop
 - Progress tracking uses Redis pub/sub → SSE to frontend
 - Task status flow: `queued → processing → completed/error/cancelled`
+- **No shared disk between the API and a worker.** A video worker may run on another machine
+  (`docs/render-worker.md`). State another process needs goes in PostgreSQL, Redis or the bucket,
+  never in a file under `TEMP_DIR`; that directory is each machine's own scratch. A job publishes
+  its output before it reports it. Local storage (`MEDIA_STORAGE=local`) still means one machine.
 
 ### Video Processing Pipeline
 
@@ -127,9 +137,18 @@ PostgreSQL 15. Schema in `init.sql`. Mixed naming conventions:
 | `src/workers/tasks.py` | ARQ worker task definitions |
 | `src/workers/job_queue.py` | Job queue management |
 | `src/workers/progress.py` | Real-time progress via Redis |
+| `src/workers/video_admission.py` | Per-account render slots; holds a job until its upload is in the bucket |
+| `src/workers/media_cleanup.py` | Deletion outbox, orphan sweeps, per-machine scratch cleanup |
+| `src/editor_state.py` | Clip studio sessions, drafts and export/combine jobs in PostgreSQL |
+| `src/local_volume.py` | Id of the disk behind `TEMP_DIR`; tags rows that name a local path |
+| `src/media_replication_ledger.py`, `src/sync_db.py` | Pending two-bucket replication in PostgreSQL, usable from boto threads |
 | `src/ai.py` | Pydantic AI agents, system prompt, segment validation |
 | `src/video_utils.py` | Video processing, cropping, subtitles (~820 lines) |
 | `src/clip_editor.py` | Clip trim, split, merge, export presets |
+| `src/editor_document.py` | Clip studio draft model (segments, words, captions, framing, B-roll) and server render |
+| `src/workflows/` | Workflows (series, topic, recap, trailer): contracts, options/gate, units, outline, planners, solvers |
+| `src/services/ai_edit_service.py` | Studio AI editing: Sonnet 5.5 plans typed operations, applied and validated here |
+| `src/workers/ai_worker.py` | Light ARQ worker for AI edits (`supoclip_ai` queue, own container) |
 | `src/broll.py` | Pexels API B-roll integration |
 | `src/caption_templates.py` | Caption template system |
 | `src/config.py` | Environment variable configuration |
@@ -137,11 +156,15 @@ PostgreSQL 15. Schema in `init.sql`. Mixed naming conventions:
 | `src/services/social_service.py` | Account connections, publish/schedule, metrics refresh, AI performance context |
 | `src/repositories/social_repository.py` | `social_accounts`, `social_posts`, `social_post_metrics` SQL |
 | `src/api/routes/social.py` | `/social/*` routes |
+| `src/feedback/` | Feedback inbox: stored submissions, admin triage, webhook outbox with SSRF-safe delivery (`docs/feedback.md`) |
+| `src/cancellation_reviews/` | Investigates every Stripe cancellation and reports it to the operator chat (`docs/cancellation-reviews.md`) |
 
 ## API Endpoints (routes in `api/routes/`)
 
 **Task lifecycle:**
-- `POST /start-with-progress` — Create task, enqueue to worker (returns task_id)
+- `POST /tasks/` — Create task, enqueue to worker (returns task_id); optional `workflow`, `workflow_options`, `instructions`
+- `GET /tasks/workflows` — What the user can make on this platform (workflows flag, env gate, limits)
+- `GET /feature-flags` — Feature flags evaluated for the caller and platform
 - `GET /tasks/` — List user tasks
 - `GET /tasks/{id}` — Get task with clips
 - `GET /tasks/{id}/progress` — SSE real-time progress stream
@@ -155,11 +178,16 @@ PostgreSQL 15. Schema in `init.sql`. Mixed naming conventions:
 - `POST /tasks/{id}/clips/merge` — Merge selected clips
 - `PATCH /tasks/{id}/clips/{clip_id}/captions` — Update captions
 - `GET /tasks/{id}/clips/{clip_id}/export?preset=tiktok` — Export with platform preset
+- `GET /tasks/{id}/clips/zip` — Stream every existing clip as one ZIP, built on the fly (`clip_archive.py`); `GET .../clips/zip/preflight` runs the same checks first. One ZIP download per user at a time (Redis slot, 429)
 
 **Media:**
 - `GET /fonts`, `GET /transitions`, `GET /caption-templates`, `GET /broll/status`
 - `POST /upload` — Upload video file
 - `GET /clips/{filename}` — Serve generated clips
+
+**Feedback:**
+- `POST /feedback` — Store a bug/feature/general/sales/cancellation message (the only way one is created); webhooks are fanned out from an outbox
+- `/admin/feedback*`, `/admin/feedback-webhooks*` — Admin inbox (filters, status, notes) and webhook destinations (Discord or HMAC-signed JSON). URLs and secrets are encrypted and never returned. UI at `/admin/feedback`
 
 **Social publishing:**
 - `GET /social/providers`, `GET /social/connections` — configured platforms and connected accounts
@@ -171,6 +199,7 @@ PostgreSQL 15. Schema in `init.sql`. Mixed naming conventions:
 - `GET /social/media/{token}` — public token-gated clip stream for Instagram
 
 Worker crons (`workers/tasks.py`): every minute `dispatch_scheduled_social_posts`, hourly `refresh_social_metrics`.
+Feedback webhook retries: every minute `deliver_feedback_webhooks` (`feedback/delivery.py`).
 Post status flow: `scheduled → queued → publishing → published/failed/cancelled`.
 
 **API keys (programmatic access):**
@@ -201,7 +230,9 @@ RevenueCat `...scale.monthly/annual` product IDs); only the display name changed
   email/name; `PATCH /api/admin/users/{id}/legacy-hd`).
   720p plans also *download* YouTube at 720p (`reduced_media_limits` → Apify quality /
   yt-dlp height cap), and their `processing_cache` key gets a `|q720` suffix so a 1080p
-  request never reuses a 720p source. Full-quality keys are unchanged.
+  request never reuses a 720p source. Full-quality keys are unchanged. The durable
+  `youtube-cache/<video_id>` full file records its height (`full_height`, one file per
+  height) and is reused only at or above the requested cap; sections always use the global cap.
 - **Scheduling** social posts requires Creator (`can_schedule_posts`); publishing
   immediately works on Pro.
 - **Annual** checkout: `interval: "year"` uses `STRIPE_PRO_/SCALE_ANNUAL_PRICE_ID`.
@@ -234,6 +265,19 @@ table (one per user, `slug` cleared on decline).
   shown until the legacy iOS listing has been rebranded. The app's paywall can
   still open Apple's redeem sheet ("Have a creator code?").
 
+## Pull requests
+
+Every PR with a visible change includes a screenshot of the feature, and a short video (inline GIF, plus the
+`.mp4` link when needed) whenever the change can be recorded. Capture it from the running app with demo data,
+push the media to an orphan `pr-assets/<branch-name>` branch, and embed it via `raw.githubusercontent.com`.
+Backend-only PRs say there is nothing visual. Full rules: "Screenshots and video in PRs" in `AGENTS.md`.
+
+## Feature tours
+
+When a change gives existing users something new to find, add a tour: an entry in
+`frontend/src/lib/feature-tours.ts`, `data-tour` on its target, and text in
+`frontend/messages/*/tours.json`. Explain the feature, don't just point at it. Rules and steps: `docs/feature-tours.md`.
+
 ## Environment Variables
 
 Required in `.env` (root) or `backend/.env`:
@@ -257,17 +301,51 @@ APIFY_EXPENSIVE_FALLBACKS=false      # Skip high-cap Apify fallback actors
 PEXELS_API_KEY=...                   # B-roll stock footage
 YOUTUBE_OAUTH_CLIENT_ID=...          # Social publishing: Google OAuth client (+ _SECRET)
 TIKTOK_CLIENT_KEY=...                # Social publishing: TikTok app (+ TIKTOK_CLIENT_SECRET)
+TIKTOK_APP_AUDITED=false             # true only after TikTok's audit; unaudited = private posts from private accounts
 INSTAGRAM_APP_ID=...                 # Social publishing: Meta app with Instagram Login (+ _SECRET)
 SOCIAL_PERFORMANCE_MIN_POSTS=3       # Measured posts before AI selection is personalized
 SOCIAL_PUBLISHING_ACCESS=off         # Rollout gate: off (default) | admins (admins + allowlist) | all
 SOCIAL_PUBLISHING_ALLOWED_EMAILS=    # Comma-separated beta emails when access=admins
+STRIPE_CANCELLATION_WEBHOOK_SECRETS= # Cancellation reviews: acct_X:whsec_... per Stripe endpoint (API)
+CANCELLATION_REVIEWS_ENABLED=false   # Cron worker investigates cancellations and posts reports (docs/cancellation-reviews.md)
+CANCELLATION_REPORT_WEBHOOK_URL=     # Signed operator-chat webhook (+ CANCELLATION_REPORT_WEBHOOK_SECRET)
+HERMES_FEEDBACK_WEBHOOK_URL=         # Hermes assistant route for every feedback submission (+ HERMES_FEEDBACK_WEBHOOK_SECRET; API + cron worker)
+WORKFLOWS_ACCESS=admins              # Series/topic/recap/trailer + instructions: off | admins | all (self-host: all)
+WORKFLOWS_ALLOWED_EMAILS=            # Comma-separated beta emails when access=admins
+WORKFLOWS_PUBLIC=                    # Workflows open to everyone while access=admins, e.g. trailer,topic
+WORKFLOW_TOPIC_MAX_CLIPS=15          # Most clips a topic run returns
+WORKFLOW_PLAN_TIMEOUT_SECONDS=1800   # Planning wall clock; past it the task fails with plan_failed
+WORKFLOW_FULL_CONTEXT_MAX_WORDS=0    # Words read in one outline call; 0 = provider default
 REDIS_HOST=localhost                 # Default: localhost
 REDIS_PORT=6379                      # Default: 6379
 QUEUED_TASK_TIMEOUT_SECONDS=180      # Fail-safe for stuck tasks
-TEMP_DIR=/tmp                        # Temp file storage
+UPLOAD_COPY_WAIT_SECONDS=1800        # Worker on another machine: wait for an upload to reach the bucket
+AI_EDIT_DAILY_LIMIT=150              # Studio AI edits per user per day (needs ANTHROPIC_API_KEY)
+TEMP_DIR=/tmp                        # Uploads, caches, renders; per machine when MEDIA_STORAGE=s3
 DATABASE_URL=postgresql+asyncpg://...
 BETTER_AUTH_SECRET=...               # Frontend auth secret
 ```
+
+## Feature flags
+
+`feature_flags` table (key, `web_enabled`, `ios_enabled`, `admins_bypass`, description, `updated_by`):
+switch a feature per platform without a deploy, in the `/admin` "Feature Flags" panel
+(`/api/admin/feature-flags/[key]`, written with Prisma). `backend/src/feature_flags.py` reads them with a
+15-second in-process cache; a missing row or unreadable table falls back to `DEFAULT_FLAGS` (off, admins bypass).
+
+- **Platform:** `x-supoclip-client: ios` from the iOS app (`AuthInterceptor`), forwarded by the web proxies
+  (`backendTraceHeaders` in `server/backend-api.ts`); anything else, API keys and MCP included, is web.
+- **On** = the platform column, or the caller is an admin and `admins_bypass` is set.
+- `GET /feature-flags` (proxied at `/api/feature-flags`) returns the evaluated booleans for the caller.
+- **`workflows`:** seeded off on web and iOS (admins bypass) until the iOS build with workflows is approved.
+  It sits on top of `WORKFLOWS_ACCESS`: both must allow. Off hides workflows in `GET /tasks/workflows` for that
+  platform and makes create/resume with a workflow 403 `WORKFLOW_NOT_AVAILABLE` before any charge.
+- **`tiktok_publishing`:** seeded off on web and iOS, no admin bypass, until TikTok audits the app's Direct Post
+  access (unaudited, TikTok rejects posts from public accounts). Off, `/social/providers` reports TikTok `configured: false,
+  paused: true` (the web shows a short notice; iOS hides it) and connect/options/publish/retry return 503. Self-hosters
+  with their own audited TikTok app turn it on in /admin.
+- Adding a flag: seed it in a migration (and `init.sql`), add its default to `DEFAULT_FLAGS`, check it with
+  `feature_flags.is_enabled(db, key, platform=client_platform(request), user_id=...)`.
 
 ## Common Workflows
 
@@ -297,6 +375,56 @@ Personalized analyses skip the shared `processing_cache` analysis entry.
 - **Platform approvals gate real users:** TikTok only allows sandbox target users until its audit,
   Instagram only app testers until Meta review, and YouTube uploads from an unaudited project stay
   private. Provider app IDs and setup notes are in `docs/configuration.md`.
+
+### Clip studio (editor)
+
+Full-screen, classic NLE layout at `/tasks/{id}/edit` (`frontend/src/components/editor/`): clip picker in the header, viewer and
+inspector on top, a full-width sequence timeline (`timeline.tsx`: V1 segments, B-roll, captions and audio tracks, in
+edit time) below. Drafts are `EditDocument`s on the `clean.mp4` (source) timeline; `sequence`/`locate` map between
+edit and source time. Preview and browser export draw through `lib/editor/render.ts`, the server export through
+`render_document`. Generated clips' B-roll opens as editable items (`broll-panel.tsx`).
+
+**State:** sessions, drafts (revision compare-and-swap) and export/combine jobs are rows (`editor_state.py`:
+`editor_sessions`, `editor_jobs`). A job row carries the document it renders, its progress (worker heartbeat) and
+the cancel request. Editor media goes to `media/editor/<session>/` in the bucket before a session is marked ready;
+`TEMP_DIR/editor/<session>/` is a per-machine cache (`asset.mediaVersion` tells a machine its copy is stale). Unit tests use `tests/fixtures/editor_store.py`.
+
+**Preparation never shortens a clip:** each job assembles its YouTube timeline in its own `youtube-work/` directory and
+reads another job's file only through a hard-linked copy. Source ranges map with `local_ranges_for(..., strict=True)`, and
+a `clean.mp4` shorter than the clip's ranges fails with `SOURCE_INCOMPLETE`. Generation saves its 9:16 plan in the source map
+(`vertical_layout`), which the editor replays into `layout.mp4` so the studio opens on the clip's own framing.
+`POST .../editor/rebuild` prepares a session again with a fresh draft; the replaced draft stays in `draft_backup`
+(`GET .../editor/backup`). The browser keeps a bounded copy per clip (`lib/editor/draft-cache.ts`): unsaved edits always,
+undo history only for the last few saved clips.
+
+**AI editing:** the "AI edit" field under the viewer (`ai-prompt.tsx`, ⌘J) posts `POST .../editor/ai` → Redis → `ai_edit_job` on the
+AI worker → Claude Sonnet 5.5 returns typed operations (`keep_ranges`, `remove_words`, `set`, `add_broll`, ...) →
+`apply_plan` clamps and validates → the browser applies the result as one undoable change (never over edits made
+meanwhile). Keep the output schema free of optional fields: the API rejects schemas whose grammar is too large.
+
+### Workflows (series, topic clips, recap, trailer)
+
+`tasks.workflow` picks what a task makes: `highlights` (default, unchanged), `series` (Part 1..N of one
+story, adjacent parts share one exact cut), `topic` (every strong moment about `workflow_options.topic`),
+`recap` (one clip of the main points) or `trailer` (one teaser that never reveals the payoff). Free-text
+`instructions` steer any workflow. Code lives in `backend/src/workflows/`; full design in `docs/workflows.md`.
+
+- **Units, not timestamps:** the transcript becomes numbered sentence units (clauses for trailers); the model
+  returns unit ids and code converts them to word-exact seconds. A cached **source outline** (chapters, points,
+  arcs, payoffs) is shared by every planner. Each planner is draft → validate → one repair → deterministic solve
+  → critique → re-solve; budgets, contiguity and spoilers never depend on the model.
+- **Locked render:** planned segments (`source_ranges`, `planned: True`) skip snapping, end extension and the
+  cold-open teaser; multi-range clips use explicit output offsets everywhere. The plan is saved to
+  `tasks.workflow_plan` before rendering; clips carry `workflow_role`, `part_number`, `workflow_meta`.
+- **Invariant:** highlights without instructions is byte-identical (prompts, cache keys, job args, render path).
+- **Fail loud, refund:** a workflow that can't deliver raises `WorkflowError` (`topic_not_found` with suggested
+  topics, `no_story`, `trailer_unbuildable`, …); its clips are deleted so the minutes are refunded, and
+  `error_code` drives the task page's next-step screen. Series/recap/trailer are all-or-nothing.
+- **Gate:** `WORKFLOWS_ACCESS=off|admins|all` (default `admins`, plus verified `WORKFLOWS_ALLOWED_EMAILS`), checked on
+  create and resume; self-hosters set `all`. The `workflows` feature flag (below) must also be on for the platform. Also `WORKFLOW_TOPIC_MAX_CLIPS`, `WORKFLOW_PLAN_TIMEOUT_SECONDS`, `WORKFLOW_FULL_CONTEXT_MAX_WORDS`.
+- **Frontend:** contract in `lib/workflows.ts`; results in `components/app/series-view.tsx`,
+  `hero-clip-view.tsx` and `workflow-failure.tsx`. MCP: `workflow`/`topic`/`part_count`/`instructions` on
+  `supoclip_create_clip_task`, plus `supoclip_list_workflows`.
 
 ### Modifying AI clip selection
 
@@ -362,6 +490,7 @@ high-cap fallback actors are not called. Runbook: `docs/youtube-download.md`.
 - **Auth:** a per-user API key in `SUPOCLIP_API_KEY` (see API keys above).
   Self-hosters may instead use `SUPOCLIP_USER_ID` (+ `SUPOCLIP_AUTH_SECRET` when
   signing is enforced).
-- **Tools:** create/list/get/wait/cancel/resume/delete tasks, list/download/
-  export clips, and public discovery (templates, transitions, fonts, B-roll).
+- **Tools:** create/list/get/wait/cancel/resume/delete tasks (any workflow),
+  list workflows, list/download/export clips, and public discovery
+  (templates, transitions, fonts, B-roll).
 - Run with `cd mcp && uv run supoclip-mcp`. Details in `mcp/README.md`.

@@ -1,4 +1,6 @@
-export interface GenerationSummary {
+import type { WorkflowSummaryFields } from "@/lib/workflows";
+
+export interface GenerationSummary extends WorkflowSummaryFields {
   id: string;
   user_id: string;
   source_id: string;
@@ -52,6 +54,12 @@ export function timeAgo(value: string, locale = "en") {
     if (Math.abs(seconds) >= size) return relative.format(Math.round(seconds / size), unit);
   }
   return JUST_NOW[locale] ?? JUST_NOW.en;
+}
+
+/** `timeAgo` capitalized, for standalone labels ("Just now", "Yesterday"). */
+export function timeAgoLabel(value: string, locale = "en") {
+  const text = timeAgo(value, locale);
+  return text.charAt(0).toLocaleUpperCase(locale) + text.slice(1);
 }
 
 /** Tailwind classes for a 0–100 virality score. */

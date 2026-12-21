@@ -32,11 +32,38 @@ async function mockApp(page: Page, billing: object) {
   await page.route(/\/api\/tasks\/?(\?.*)?$/, (route) => route.fulfill({ json: { tasks: [] } }));
 }
 
+test.describe("creator-code checkout", () => {
+  test("retains a validated house code when choosing a plan", async ({ page }) => {
+    await mockApp(page, free);
+    // Demo transports for the real settings UI. Account routing and the Stripe
+    // guard are exercised separately by the offer route's server tests.
+    await page.route("**/api/affiliates/offer?**", (route) =>
+      route.fulfill({ json: { code: "DEMOHOUSE" } }));
+    await page.route("**/api/billing/checkout", (route) =>
+      route.fulfill({ json: { url: "https://checkout.example/demo" } }));
+    await page.route("https://checkout.example/demo", (route) =>
+      route.fulfill({ contentType: "text/html", body: "Demo Checkout transport" }));
+
+    await page.goto("/settings#plan");
+    await page.getByRole("button", { name: "Have a creator code?" }).click();
+    await page.getByRole("textbox", { name: "Creator code" }).fill("demohouse");
+    await page.getByRole("button", { name: "Apply", exact: true }).click();
+    await expect(page.getByText("Creator code DEMOHOUSE: 20% off your first 3 months.")).toBeVisible();
+    await page.locator("#plan").screenshot({ path: "test-results/creator-code-applied.png" });
+
+    const checkout = page.waitForRequest((request) =>
+      request.url().endsWith("/api/billing/checkout") && request.method() === "POST");
+    await page.getByRole("button", { name: /Choose Pro/ }).click();
+    expect((await checkout).postDataJSON()).toMatchObject({ plan: "pro", code: "DEMOHOUSE" });
+    await expect(page).toHaveURL("https://checkout.example/demo");
+  });
+});
+
 test("free users explore first and see plans when they generate", async ({ page }) => {
   await mockApp(page, free);
   await page.goto("/");
   await expect(
-    page.getByRole("main").getByText("Pick a plan to start clipping", { exact: true }),
+    page.getByRole("main").getByText("One long video. A week of shorts.", { exact: true }),
   ).toBeVisible();
   await page.screenshot({ path: "test-results/upgrade-home-free.png" });
 
@@ -97,7 +124,7 @@ test("settings shows Pro users the step up to Creator and yearly billing", async
   await expect(page.getByRole("button", { name: "Save Preferences" })).toBeVisible();
 });
 
-test("resuming past the limit opens the upgrade dialog", async ({ page }) => {
+test("retrying past the limit opens the upgrade dialog", async ({ page }) => {
   await mockApp(page, proAtLimit);
   const task = { id: "one", user_id: "user", source_title: "A conversation worth sharing", source_type: "youtube", status: "cancelled", clips_count: 0, created_at: "2026-09-16T10:00:00Z", updated_at: "2026-09-16T10:00:00Z" };
   await page.route("**/api/tasks/one", (route) => route.fulfill({ json: task }));
@@ -107,7 +134,7 @@ test("resuming past the limit opens the upgrade dialog", async ({ page }) => {
     json: { detail: { code: "SUBSCRIPTION_REQUIRED", message: "Plan usage limit reached", billing: proAtLimit } },
   }));
   await page.goto("/tasks/one");
-  await page.getByRole("button", { name: "Resume" }).click();
+  await page.getByRole("button", { name: "Retry generation" }).click();
   await expect(page.getByRole("dialog").getByText("You've used all 10 hours on Pro this month")).toBeVisible();
 });
 
@@ -127,7 +154,8 @@ test("a video longer than the minutes left says how short they are", async ({ pa
 test("locked custom fonts open a font-specific prompt", async ({ page }) => {
   await mockApp(page, free);
   await page.goto("/");
-  await page.getByRole("button", { name: "Default" }).click();
+  await page.getByRole("button", { name: /^Settings:/ }).click();
+  await page.getByRole("tab", { name: /Captions/ }).click();
   await page.getByRole("button", { name: /Use your own fonts/ }).click();
   await expect(page.getByRole("dialog").getByText("Captions in your brand's own font")).toBeVisible();
   await page.waitForTimeout(2200);

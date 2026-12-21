@@ -14,3 +14,8 @@ export function postAuthPath(search: string): string {
   }
   return next;
 }
+
+/** Sign-in page that returns to `path` (pathname plus search) afterwards. */
+export function signInPath(path: string): string {
+  return `/sign-in?${new URLSearchParams({ next: path })}`;
+}

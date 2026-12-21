@@ -6,12 +6,19 @@ readonly APP_DIR=/opt/supoclip/app
 readonly BACKUP_DIR=/opt/supoclip/backups
 readonly GITHUB_REPO=Oscar-G13/arxsable-clips
 
+# Image pins for Redis and Ollama live outside the checkout so upstream merges cannot drop them.
+MAINTENANCE_OVERRIDES=()
+for f in "$ROOT_DIR/ollama-maintenance.yml" "$ROOT_DIR/redis-maintenance.yml"; do
+  [[ -r "$f" ]] && MAINTENANCE_OVERRIDES+=(-f "$f")
+done
+
 compose() {
   docker compose \
     --project-name supoclip \
     --project-directory "$APP_DIR" \
     -f "$APP_DIR/docker-compose.yml" \
     -f "$APP_DIR/docker-compose.override.yml" \
+    "${MAINTENANCE_OVERRIDES[@]}" \
     "$@"
 }
 

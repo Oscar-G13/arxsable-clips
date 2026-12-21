@@ -1,4 +1,5 @@
 import { parseApiError, formatSupportMessage } from "@/lib/api-error";
+import { isYouTubeHost, youtubeVideoId } from "@/lib/youtube-url";
 
 /** Default upload cap: 4 GB. Matches the backend MAX_VIDEO_UPLOAD_BYTES default. */
 export const DEFAULT_MAX_VIDEO_UPLOAD_BYTES = 4_000_000_000;
@@ -27,6 +28,35 @@ export function uploadTooLargeMessage(limitBytes: number, fileBytes?: number): s
   return `This file is over the ${limit} upload limit. Try a shorter export or a smaller file.`;
 }
 
+/**
+ * Length of a local video file in seconds, read from its metadata without
+ * uploading it. Null when the browser cannot read the file in time; callers
+ * treat that as unknown and leave the check to the server.
+ */
+export function readVideoDuration(file: File, timeoutMs = 8000): Promise<number | null> {
+  if (typeof document === "undefined" || typeof URL.createObjectURL !== "function") return Promise.resolve(null);
+  return new Promise((resolve) => {
+    const video = document.createElement("video");
+    const objectUrl = URL.createObjectURL(file);
+    let done = false;
+    const finish = (seconds: number | null) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      video.removeAttribute("src");
+      video.load();
+      URL.revokeObjectURL(objectUrl);
+      resolve(seconds !== null && Number.isFinite(seconds) && seconds > 0 ? seconds : null);
+    };
+    const timer = setTimeout(() => finish(null), timeoutMs);
+    video.preload = "metadata";
+    video.muted = true;
+    video.onloadedmetadata = () => finish(video.duration);
+    video.onerror = () => finish(null);
+    video.src = objectUrl;
+  });
+}
+
 // Only surface the font search box once the list is long enough to need it.
 export const FONT_SEARCH_THRESHOLD = 8;
 
@@ -37,7 +67,7 @@ export function validateVideoSourceUrl(value: string): { source?: SupportedVideo
   let parsed: URL; try { parsed = new URL(value.trim()); } catch { return { error: "Enter a valid YouTube, Twitch VOD/clip, or Kick VOD/clip URL." }; }
   if (!["http:", "https:"].includes(parsed.protocol)) return { error: "Enter a valid video URL." };
   const host = parsed.hostname.toLowerCase().replace(/^www\./, ""), path = parsed.pathname.replace(/\/$/, "");
-  if (["youtu.be", "youtube.com", "m.youtube.com", "music.youtube.com"].includes(host)) return extractYouTubeVideoId(value) ? { source: "youtube" } : { error: "Enter a valid YouTube video URL." };
+  if (isYouTubeHost(host)) return youtubeVideoId(value) ? { source: "youtube" } : { error: "Enter a valid YouTube video URL." };
   if (host === "clips.twitch.tv" && /^\/[A-Za-z0-9_-]+$/.test(path)) return { source: "twitch" };
   if (["twitch.tv", "m.twitch.tv", "go.twitch.tv"].includes(host)) {
     if (/^\/videos\/\d+$/.test(path) || /^\/[A-Za-z0-9_]+\/clip\/[A-Za-z0-9_-]+$/.test(path)) return { source: "twitch" };
@@ -77,40 +107,8 @@ type S3UploadAuthorization = {
 
 type UploadAuthorization = DirectUploadAuthorization | ProxyUploadAuthorization | S3UploadAuthorization;
 
-const extractYouTubeVideoId = (value: string): string | null => {
-  const input = value.trim();
-  if (!input) return null;
-
-  try {
-    const parsed = new URL(input);
-    const host = parsed.hostname.replace(/^www\./, "");
-
-    if (host === "youtu.be") {
-      const id = parsed.pathname.split("/").filter(Boolean)[0];
-      return id && id.length === 11 ? id : null;
-    }
-
-    if (host === "youtube.com" || host === "m.youtube.com" || host === "music.youtube.com") {
-      const fromSearch = parsed.searchParams.get("v");
-      if (fromSearch && fromSearch.length === 11) {
-        return fromSearch;
-      }
-
-      const pathParts = parsed.pathname.split("/").filter(Boolean);
-      const embedId = pathParts[0] === "embed" ? pathParts[1] : null;
-      if (embedId && embedId.length === 11) {
-        return embedId;
-      }
-    }
-  } catch {
-    return null;
-  }
-
-  return null;
-};
-
 export const getYouTubeThumbnailUrl = (value: string): string | null => {
-  const videoId = extractYouTubeVideoId(value);
+  const videoId = youtubeVideoId(value);
   return videoId ? `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg` : null;
 };
 

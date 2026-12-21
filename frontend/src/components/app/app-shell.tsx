@@ -6,7 +6,7 @@ import { usePathname, useRouter } from "next/navigation";
 import { useLocale, useTranslations } from "next-intl";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  ArrowRight, Bot, ChartColumn, CornerDownLeft, Film, LogOut, Plus, Search, Settings, Share2, Shield, Sparkles,
+  ArrowRight, Bot, ChartColumn, CornerDownLeft, Film, ListChecks, ListOrdered, LogOut, Play, Plus, Search, Settings, Share2, Shield, Sparkles, Target,
 } from "lucide-react";
 import { toast } from "sonner";
 import { signOut, useSession } from "@/lib/auth-client";
@@ -18,11 +18,16 @@ import { getUpgradeState } from "@/components/billing/upgrade-prompt";
 import { fetchGenerations, timeAgo, type GenerationSummary } from "@/lib/generations";
 import { StatusBadge } from "@/components/app/status-badge";
 import { Announcements } from "@/components/announcements";
+import { ThemeToggle } from "@/components/theme-toggle";
+import { useAppTheme } from "@/components/theme-provider";
+import { availableWorkflows, useWorkflowsInfo } from "@/components/workflow-picker";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { Kbd } from "@/components/ui/kbd";
 import { TRUNCATED_CONTENT_TITLE_CLASS } from "@/lib/typography";
 import { cn } from "@/lib/utils";
+import { FeatureTourHost } from "@/components/feature-tour";
+import type { Workflow } from "@/lib/workflows";
 
 // `mobile: false` keeps an item out of the five-slot mobile tab bar.
 // `social: true` items only show when social publishing is enabled for the user.
@@ -42,16 +47,27 @@ function initials(name?: string | null, email?: string | null) {
   return source.split(/[\s@.]+/).filter(Boolean).slice(0, 2).map((part) => part[0]?.toUpperCase()).join("");
 }
 
-/** Signed-in application chrome: sidebar on desktop, tab bar on mobile, ⌘K palette everywhere. */
-export function AppShell({ children }: { children: React.ReactNode }) {
+/** What the create screen tells the tour host; other pages need nothing. */
+export type ShellTour = {
+  /** The user is doing something: don't start a tour, and leave one that's showing. */
+  busy: boolean;
+  onWorkflow?: (workflow: Workflow) => void;
+  onEnd?: () => void;
+};
+
+/** Signed-in application chrome: sidebar on desktop, tab bar on mobile, ⌘K palette and feature tours everywhere. */
+export function AppShell({ children, tour }: { children: React.ReactNode; /** Set by the create screen, the only page a tour starts on. */ tour?: ShellTour }) {
   const t = useTranslations("shell");
   const { data: session } = useSession();
   const pathname = usePathname();
   const router = useRouter();
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [billing] = useBillingSummary(Boolean(session?.user));
-  // The editor needs every pixel — collapse the sidebar to an icon rail there.
-  const compact = /^\/tasks\/[^/]+\/edit/.test(pathname);
+  // The editor is a full-screen workspace with its own back button: no app
+  // chrome there. Elements stay in place (hidden) so children keep their position.
+  const immersive = /^\/tasks\/[^/]+\/edit/.test(pathname);
+  const compact = immersive;
+  const navigate = useCallback((path: string) => router.push(path), [router]);
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -74,6 +90,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   // Children must keep the same tree position whether or not the session has
   // loaded — otherwise the page remounts and re-runs its initial fetches.
   const user = session?.user;
+  useAppTheme(Boolean(user));
   const admin = Boolean((user as { is_admin?: boolean } | undefined)?.is_admin);
   const socialAccess = useSocialAccess(Boolean(user));
   const labeled = NAV.map((item) => ({ ...item, label: t(`nav.${item.labelKey}`) }));
@@ -85,7 +102,8 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     <div data-app-shell={user ? "" : undefined} className={cn(user && "flex min-h-dvh bg-canvas")}>
       {user ? <aside
         className={cn(
-          "sticky top-0 hidden h-dvh shrink-0 flex-col border-r border-sidebar-border bg-sidebar md:flex",
+          "sticky top-0 hidden h-dvh shrink-0 flex-col border-r border-sidebar-border bg-sidebar",
+          !immersive && "md:flex",
           compact ? "w-16 items-center px-2" : "w-60 px-3",
         )}
       >
@@ -102,7 +120,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           {items.map((item) => {
             const active = item.match(pathname);
             return (
-              <SidebarLink key={item.href} compact={compact} href={item.href} label={item.label} active={active}>
+              <SidebarLink key={item.href} compact={compact} href={item.href} label={item.label} active={active} tour={"labelKey" in item ? `nav-${item.labelKey}` : undefined}>
                 <item.icon className="size-4" />
               </SidebarLink>
             );
@@ -123,7 +141,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         </button>
 
         <div className="mt-auto w-full space-y-2 pb-3">
-          <Announcements key={user.id} userId={user.id} compact={compact} />
+          <Announcements key={user.id} userId={user.id} compact={compact} className="w-full" />
           {!compact && billing?.monetization_enabled && <UsageCard billing={billing} />}
           <UserRow compact={compact} name={user.name} email={user.email} />
         </div>
@@ -136,6 +154,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           </Link>
           <div className="flex items-center gap-1">
             <Announcements key={user.id} userId={user.id} compact />
+            <ThemeToggle tooltipSide="bottom" className="rounded-lg p-2 hover:bg-accent [&_svg]:size-5" />
             <button type="button" onClick={() => setPaletteOpen(true)} aria-label={t("search.generations")} className="rounded-lg p-2 text-muted-foreground hover:bg-accent">
               <Search className="size-5" />
             </button>
@@ -144,11 +163,11 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         {children}
       </div>
 
-      {user ? <nav aria-label={t("search.mobileNav")} style={{ gridTemplateColumns: `repeat(${mobileNav.length}, minmax(0, 1fr))` }} className="fixed inset-x-0 bottom-0 z-40 grid border-t bg-background/90 pb-[env(safe-area-inset-bottom)] backdrop-blur md:hidden">
+      {user && !immersive ? <nav aria-label={t("search.mobileNav")} style={{ gridTemplateColumns: `repeat(${mobileNav.length}, minmax(0, 1fr))` }} className="fixed inset-x-0 bottom-0 z-40 grid border-t bg-background/90 pb-[env(safe-area-inset-bottom)] backdrop-blur md:hidden">
         {mobileNav.map((item) => {
           const active = item.match(pathname);
           return (
-            <Link key={item.href} href={item.href} aria-current={active ? "page" : undefined}
+            <Link key={item.href} href={item.href} data-tour={`nav-${item.labelKey}`} aria-current={active ? "page" : undefined}
               className={cn("flex h-16 flex-col items-center justify-center gap-1 text-[11px] font-medium", active ? "text-foreground" : "text-muted-foreground")}>
               <item.icon className={cn("size-5", active && "text-brand")} />{item.label}
             </Link>
@@ -157,15 +176,25 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       </nav> : null}
 
       {user ? <CommandPalette open={paletteOpen} onOpenChange={setPaletteOpen} /> : null}
+      <FeatureTourHost
+        enabled={Boolean(user) && !immersive}
+        pathname={pathname}
+        navigate={navigate}
+        canStart={tour !== undefined && pathname === "/"}
+        busy={tour?.busy}
+        onWorkflow={tour?.onWorkflow}
+        onEnd={tour?.onEnd}
+      />
     </div>
   );
 }
 
-function SidebarLink({ href, label, active, compact, shortcut, className, children }: {
-  href: string; label: string; active?: boolean; compact: boolean; shortcut?: string; className?: string; children: React.ReactNode;
+function SidebarLink({ href, label, active, compact, shortcut, className, tour, children }: {
+  href: string; label: string; active?: boolean; compact: boolean; shortcut?: string; className?: string; /** `data-tour` target for the welcome tour. */ tour?: string; children: React.ReactNode;
 }) {
   const link = (
     <Link
+      data-tour={tour}
       href={href}
       aria-current={active ? "page" : undefined}
       aria-label={compact ? label : undefined}
@@ -198,7 +227,7 @@ function UsageCard({ billing }: { billing: NonNullable<ReturnType<typeof useBill
     ? t("usage.moreWith", { name: tCommon(`plans.${billingPlanMessageKey(upgrade.nextPlan.id)}`) })
     : null;
   return (
-    <Link href="/settings#plan" className="group block rounded-xl border border-sidebar-border bg-background p-3 text-xs transition-colors hover:border-foreground/20">
+    <Link data-tour="usage" href="/settings#plan" className="group block rounded-xl border border-sidebar-border bg-background p-3 text-xs transition-colors hover:border-foreground/20">
       <div className="flex items-center justify-between">
         <span className="font-semibold">{tCommon(`plans.${billingPlanMessageKey(billing.plan)}`)}</span>
         <span className="text-muted-foreground tabular-nums">
@@ -241,6 +270,7 @@ function UserRow({ compact, name, email }: { compact: boolean; name?: string | n
           <p className="truncate text-xs text-muted-foreground">{email}</p>
         </div>
       )}
+      <ThemeToggle tooltipSide={compact ? "right" : "top"} />
       <Tooltip>
         <TooltipTrigger asChild>
           <button type="button" onClick={() => void handleSignOut()} disabled={signingOut} aria-label={t("user.signOut")}
@@ -256,8 +286,17 @@ function UserRow({ compact, name, email }: { compact: boolean; name?: string | n
 
 type PaletteEntry = { id: string; label: string; hint?: string; href: string; icon: typeof Film; generation?: GenerationSummary };
 
+// "New series" and friends open the create screen with that workflow picked.
+const WORKFLOW_SHORTCUTS = [
+  { id: "series", icon: ListOrdered },
+  { id: "topic", icon: Target },
+  { id: "recap", icon: ListChecks },
+  { id: "trailer", icon: Play },
+] as const;
+
 function CommandPalette({ open, onOpenChange }: { open: boolean; onOpenChange: (open: boolean) => void }) {
   const t = useTranslations("shell");
+  const tHome = useTranslations("home");
   const locale = useLocale();
   const router = useRouter();
   const [query, setQuery] = useState("");
@@ -273,10 +312,15 @@ function CommandPalette({ open, onOpenChange }: { open: boolean; onOpenChange: (
   }, [open]);
 
   const socialAccess = useSocialAccess(open);
+  const workflowsInfo = useWorkflowsInfo(open);
   const entries = useMemo<PaletteEntry[]>(() => {
     const q = query.trim().toLowerCase();
+    const offered = availableWorkflows(workflowsInfo);
     const actions: PaletteEntry[] = [
       { id: "new", label: t("nav.newGeneration"), hint: t("palette.newHint"), href: "/dashboard", icon: Plus },
+      ...WORKFLOW_SHORTCUTS.filter((shortcut) => offered.has(shortcut.id)).map((shortcut) => ({
+        id: `new-${shortcut.id}`, label: tHome(`palette.${shortcut.id}`), href: `/dashboard?workflow=${shortcut.id}`, icon: shortcut.icon,
+      })),
       { id: "library", label: t("palette.library"), href: "/list", icon: Film },
       ...(socialAccess === true ? [{ id: "social", label: t("palette.social"), hint: t("palette.socialHint"), href: "/settings/social", icon: Share2 },
       { id: "analytics", label: t("nav.analytics"), hint: t("palette.analyticsHint"), href: "/analytics", icon: ChartColumn }] : []),
@@ -291,7 +335,7 @@ function CommandPalette({ open, onOpenChange }: { open: boolean; onOpenChange: (
         href: `/tasks/${generation.id}`, icon: Film, generation,
       }));
     return [...actions, ...matches];
-  }, [generations, query, socialAccess, t, locale]);
+  }, [generations, query, socialAccess, workflowsInfo, t, tHome, locale]);
 
   const go = useCallback((entry: PaletteEntry | undefined) => {
     if (!entry) return;

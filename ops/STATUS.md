@@ -1,9 +1,9 @@
 # Arx Clips Status
 
-- Date (Europe/Helsinki): 2026-12-30
-- Application commit: `01de2f3c4df37cc3972add409ca72fb485b18b28`
-- Upstream main: `26a3a31a4d3caa58b1caa08d83328032770d7f11`
-- Commits behind upstream: 886
+- Date (Europe/Helsinki): 2026-12-31
+- Application commit: `53125bb5ce154899e40c84bf15e02012cedefb5c`
+- Upstream main: `49af82b786862a993491d0115f844cc9fecef986`
+- Commits behind upstream: 892
 - Last database backup: `db-2026-12-21.sql.gz` (12K)
 - Last media backup: `media-2026-12-21.tar.gz` (151M)
 
@@ -11,25 +11,25 @@
 
 | Container | Started | Uptime | State | Health |
 |---|---|---:|---|---|
-| `supoclip-ai-worker` | 2026-12-21T17:48:59.456132688Z | 8d 13h 34m | running | healthy |
-| `supoclip-backend` | 2026-12-21T17:48:59.660774735Z | 8d 13h 34m | running | healthy |
-| `supoclip-frontend` | 2026-12-21T20:07:50.732744074Z | 8d 11h 15m | running | healthy |
-| `supoclip-ollama` | 2026-12-21T14:38:54.841709007Z | 8d 16h 44m | running | healthy |
-| `supoclip-postgres` | 2026-12-21T14:38:54.63819226Z | 8d 16h 44m | running | healthy |
-| `supoclip-redis` | 2026-12-21T14:38:56.441862906Z | 8d 16h 44m | running | healthy |
-| `supoclip-worker` | 2026-12-21T17:49:10.469022875Z | 8d 13h 33m | running | healthy |
+| `supoclip-ai-worker` | 2026-12-31T06:02:16.707730846Z | 0d 01h 20m | running | healthy |
+| `supoclip-backend` | 2026-12-31T06:02:16.481464979Z | 0d 01h 20m | running | healthy |
+| `supoclip-frontend` | 2026-12-31T06:02:14.296853864Z | 0d 01h 20m | running | healthy |
+| `supoclip-ollama` | 2026-12-31T06:02:16.568247196Z | 0d 01h 20m | running | healthy |
+| `supoclip-postgres` | 2026-12-31T06:02:16.206979538Z | 0d 01h 20m | running | healthy |
+| `supoclip-redis` | 2026-12-31T06:02:16.128757848Z | 0d 01h 20m | running | healthy |
+| `supoclip-worker` | 2026-12-31T06:02:16.504234536Z | 0d 01h 20m | running | healthy |
 
 ## Docker Compose
 
 ```text
-SERVICE     STATE     STATUS                PORTS
-ai-worker   running   Up 8 days (healthy)   8000/tcp
-backend     running   Up 8 days (healthy)   127.0.0.1:8000->8000/tcp
-frontend    running   Up 8 days (healthy)   127.0.0.1:3107->3107/tcp
-ollama      running   Up 8 days (healthy)   11434/tcp
-postgres    running   Up 8 days (healthy)   5432/tcp
-redis       running   Up 8 days (healthy)   127.0.0.1:6379->6379/tcp
-worker      running   Up 8 days (healthy)   8000/tcp
+SERVICE     STATE     STATUS                       PORTS
+ai-worker   running   Up About an hour (healthy)   8000/tcp
+backend     running   Up About an hour (healthy)   127.0.0.1:8000->8000/tcp
+frontend    running   Up About an hour (healthy)   127.0.0.1:3107->3107/tcp
+ollama      running   Up About an hour (healthy)   11434/tcp
+postgres    running   Up About an hour (healthy)   5432/tcp
+redis       running   Up About an hour (healthy)   127.0.0.1:6379->6379/tcp
+worker      running   Up About an hour (healthy)   8000/tcp
 ```
 
 ## Database activity

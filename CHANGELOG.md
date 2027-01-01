@@ -4,6 +4,10 @@ What changed in Arx Clips for people using the product. Newest dates are first.
 
 Add a line here when a pull request changes something a user can see. Use **New**, **Improved**, **Fixed**, or **Under the hood**, describe the change in plain language, and link the pull request. Skip internal-only work, or fold it into one **Under the hood** line. Do not include customer names, email addresses, user IDs, or anything else private.
 
+## 2027-01-01
+
+- **Fixed:** The copyright year updates at midnight Pacific time on New Year’s Day, even on pages left open. ([Change](https://github.com/Oscar-G13/arxsable-clips/commit/2f707174844c81a6013aa34294ee5e5857cbc252))
+
 ## 2026-11-18
 
 - **New:** Join the SupoClip Discord community from the homepage, changelog, or site footer to share clips, get editing tips, and vote on feature ideas. ([#437](https://github.com/FujiwaraChoki/supoclip/pull/437))

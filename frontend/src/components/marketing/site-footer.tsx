@@ -5,6 +5,7 @@ import Link from "next/link";
 import { ArrowUpRight } from "lucide-react";
 import { useTranslations } from "next-intl";
 
+import { FooterYear } from "@/components/marketing/footer-year";
 import { catalogKey } from "@/i18n/config";
 import { getMarketingLink, getMarketingLinks } from "@/lib/marketing-links";
 import { COMPANY_NAME, DISCORD_COMMUNITY_URL, GITHUB_URL } from "@/lib/site";
@@ -78,7 +79,7 @@ export function SiteFooter() {
           </p>
           <div className="mt-4 flex flex-wrap gap-x-4 gap-y-2 text-xs text-muted-foreground">
             <a href={GITHUB_URL} target="_blank" rel="noopener noreferrer" className={linkClassName}>{t("footer.github")}</a>
-            <span>&copy; {new Date().getFullYear()} {COMPANY_NAME}</span>
+            <span>&copy; <FooterYear /> {COMPANY_NAME}</span>
           </div>
         </div>
         {columns.map((column) => (
